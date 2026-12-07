@@ -26,7 +26,7 @@ Use explicit, unique job IDs such as `validate-pr-title`, `rust-format`,
 context.
 
 Matrix jobs use the job ID plus identifying dimensions, such as
-`publish-wheel (linux-x86_64)`. Avoid runner labels, environment variables, and
+`build-wheel (linux-x86_64)`. Avoid runner labels, environment variables, and
 whole matrix objects in check names. IDs and expanded names must be unique
 across workflows.
 
@@ -70,6 +70,9 @@ support. Code validation builds one wheel and shares it with five parallel jobs
 for Python 3.11 through 3.15. Each job checks imports and list writes without
 NumPy, installs the locked `test` and `typing` groups, and runs tests and type
 checks. Release builds produce one wheel for each platform in `wheels.yml`.
+After all platforms succeed, a release tag push publishes the wheels with PyPI
+attestations. Configure the `nominal-streaming` Trusted Publisher with repository
+`nominal-io/nominal-streaming`, workflow `wheels.yml`, and an empty environment field.
 
 When adopting the Python 3.11 minimum, remove the obsolete
 `python-wheel-test (abi3 3.10)` and `python-wheel-test (abi3 3.11)` contexts from
