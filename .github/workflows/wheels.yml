@@ -13,9 +13,12 @@ defaults:
   run:
     shell: bash
 
+permissions:
+  contents: read
+
 jobs:
-  publish-wheel:
-    name: publish-wheel (${{ matrix.platform.label }})
+  build-wheel:
+    name: build-wheel (${{ matrix.platform.label }})
     runs-on: ${{ matrix.platform.runner }}
     strategy:
       fail-fast: false
@@ -160,16 +163,28 @@ jobs:
           maturin-version: ${{ env.MATURIN_VERSION }}
         env: ${{ matrix.platform.env }}
 
-      - name: Install uv
-        uses: astral-sh/setup-uv@v7
+      - name: Upload wheel
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          version: "0.8.x"
-          enable-cache: false
+          name: wheels-${{ matrix.platform.label }}
+          path: dist/*.whl
+          if-no-files-found: error
 
-      # Only publish for release tags. This keeps workflow_dispatch usable as a
-      # build-only dry run, which is the only way to exercise the wheel matrix
-      # without pushing to PyPI.
-      - name: Publish wheel
-        if: ${{ startsWith(github.ref, 'refs/tags/') }}
-        run: |
-          uv publish --token ${{ secrets.PYPI_TOKEN }}
+  publish:
+    needs: build-wheel
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: depot-ubuntu-24.04-4
+    permissions:
+      id-token: write
+    steps:
+      - name: Download release wheels
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: wheels-*
+          merge-multiple: true
+          path: dist
+
+      - name: Publish wheels to PyPI with attestations
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          skip-existing: true
