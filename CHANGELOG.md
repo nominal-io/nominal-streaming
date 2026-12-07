@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.1](https://github.com/nominal-io/nominal-streaming/compare/v0.12.0...v0.12.1) - 2026-12-07
+
+### Other
+
+- update Cargo.toml dependencies
+
 ## [0.12.0](https://github.com/nominal-io/nominal-streaming/compare/v0.11.2...v0.12.0) - 2026-11-26
 
 ### Added
