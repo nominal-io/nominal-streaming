@@ -114,7 +114,7 @@ The transport doesn't change how you [write points](write.md). Leave it at `v1-h
 
 Try it when `v1-http` can't keep up with your rate, or when failed requests cost too much on a slow or lossy link, where `v1-http` sends a whole request again. Before you rely on it, read [what it doesn't do yet](#what-v2-grpc-doesnt-do-yet), and measure it on your own network and data with [`write_stream_bench`](#measure-what-a-transport-sustains).
 
-The client's own ceiling is lower with `v2-grpc`: one thread builds every chunk, where `v1-http` builds requests on two. In a test against an in-memory server, with no network in the way, the peak rate was roughly 25 to 45% lower than `v1-http`'s, and still tens of millions of points a second.
+The client's own ceiling is lower with `v2-grpc`: one thread builds every chunk, where `v1-http` builds requests on two. Neither transport's ceiling has been measured against Nominal.
 
 ### Requirements
 
