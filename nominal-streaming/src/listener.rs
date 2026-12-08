@@ -11,21 +11,38 @@ use crate::types::ChannelDescriptor;
 use crate::write_stream::WriteStreamError;
 
 /// What the v2 gRPC transport ([`Transport::V2Grpc`](crate::write_stream::Transport::V2Grpc))
-/// reports to listeners. The v1 transport reports through `on_error` and `on_success`.
+/// reports to listeners. The v1 transport reports through `on_error` and `on_success`, which
+/// the v2 transport never calls.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum WriteStreamEvent<'a> {
-    /// Points that will not reach Core, with the count per channel. They were refused by a
-    /// client-side limit check, rejected by the server, or dropped as the head of a stream that
-    /// ended on a message the server can't accept. They are not retried and not written to a
-    /// fallback file.
+    /// Points that will not reach Core, with the count per channel. They are not retried and
+    /// not written to a fallback file. `error` says why:
+    ///
+    /// - [`LimitExceeded`](WriteStreamError::LimitExceeded) or
+    ///   [`SchemaBudgetExhausted`](WriteStreamError::SchemaBudgetExhausted): the client refused
+    ///   them before sending. Each flush of a write buffer reports one event per reason.
+    /// - [`Rejected`](WriteStreamError::Rejected): the server rejected their chunk.
+    /// - [`DeclarationRejected`](WriteStreamError::DeclarationRejected): the server refused a
+    ///   schema their chunk uses.
+    /// - [`PoisonMessage`](WriteStreamError::PoisonMessage): a call ended on their chunk, which
+    ///   the server can't accept.
+    /// - [`StreamEnded`](WriteStreamError::StreamEnded): the task of their stream stopped
+    ///   before the chunk was answered.
+    ///
+    /// The last four drop a whole chunk, and report every channel that has points in it.
     PointsDropped {
         error: &'a WriteStreamError,
         channels: &'a [(ChannelDescriptor, usize)],
     },
-    /// One of the pool's streams ended abnormally: an authentication failure, a transport
-    /// error, or no response within the liveness timeout. No data is lost: the client
-    /// reconnects and replays what was not acknowledged.
+    /// A call of one of the pool's streams ended abnormally: an authentication failure, no
+    /// response within the liveness timeout, an end before the server answered anything
+    /// (which includes a connection that could not be made), a status that is not routine, or
+    /// an answer out of order. This event itself loses no data: the client reconnects and
+    /// replays what was not answered. When the call ended on a chunk the server can't accept,
+    /// that chunk is reported separately as `PointsDropped`.
+    ///
+    /// Routine ends are not reported: see [`WriteStreamError::StreamEnded`].
     StreamError {
         stream_index: usize,
         error: &'a WriteStreamError,

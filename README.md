@@ -6,9 +6,19 @@ Please refer to the crate documentation at https://docs.rs/nominal-streaming/lat
 
 ## Transports
 
-A stream sends points to Nominal over HTTP by default (`v1-http`). An experimental second transport, `v2-grpc`, sends them over pipelined gRPC streams, where the server acknowledges each chunk and only unacknowledged chunks are sent again after a reconnect. Select it with `NominalStreamOpts::with_transport(Transport::V2Grpc)`. It has no file fallback yet, and delivery is at-least-once. See [Choose the transport](https://github.com/nominal-io/nominal-streaming/blob/main/docs/guides/configure.md#choose-the-transport) for its options and the full list of what it doesn't do yet.
+A stream sends points to Nominal over HTTP by default (`v1-http`). An experimental second transport, `v2-grpc`, sends them over pipelined gRPC streams, where the server answers each chunk and only unanswered chunks are sent again after a reconnect. Select it with `NominalStreamOpts::with_transport(Transport::V2Grpc)`.
 
-To measure what either transport sustains on your network, run the `write_stream_bench` example. It needs no server to try out:
+Before you use `v2-grpc`, know what it doesn't do yet:
+
+- It has no file fallback and no file output. Building a stream with either is an error.
+- Delivery is at-least-once: a chunk that is sent again can duplicate its points.
+- Points the client or the server refuses are dropped and reported to listeners. They aren't retried or saved.
+- Its default of 4 gRPC streams holds about 3,400 channels. Set `WriteStreamOpts::with_streams` to at least your channel count divided by 850.
+- Writes and `Drop` wait, without a time limit, while Nominal doesn't answer.
+
+See [Choose the transport](https://github.com/nominal-io/nominal-streaming/blob/main/docs/guides/configure.md#choose-the-transport) for its requirements, its options and the full list.
+
+To measure what either transport sustains on your network, run the `write_stream_bench` example. It needs no server to try out on `v1-http`. A `v2-grpc` run needs `--target core`:
 
 ```shell
 cargo run --release --example write_stream_bench -- --help

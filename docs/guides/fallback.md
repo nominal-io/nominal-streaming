@@ -9,6 +9,8 @@ Data that cannot be sent to Nominal due to a network disruption or saturation go
 
 The library takes a filename, but that filename is not used because the stream adds its start time (UTC) to the file name automatically. For example, `fallback.avro` becomes `fallback_20260101_120000.avro`.
 
+A fallback file needs the default `v1-http` transport. The experimental [`v2-grpc` transport](configure.md#choose-the-transport) has none, and a stream built with both fails to start.
+
 ::::{tab-set}
 :sync-group: lang
 

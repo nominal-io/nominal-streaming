@@ -50,7 +50,7 @@ For example:
 
 (See below for a [full example](#example-streaming-from-memory-to-nominal-core-with-file-fallback), that also shows how to create the `token`, `dataset_rid`, and `handle` values above.)
 
-A stream to Nominal Core sends HTTP requests by default. The experimental `v2-grpc` transport sends over pipelined gRPC streams instead, with an acknowledgement per message and replay of unacknowledged messages on reconnect. It can't be combined with a file yet, and delivery is at-least-once:
+A stream to Nominal Core sends HTTP requests by default. The experimental `v2-grpc` transport sends over pipelined gRPC streams instead. The server answers every chunk, and the chunks left unanswered are sent again after a reconnect, so delivery is at-least-once. It can't be combined with a file yet: `try_build` returns an error for `stream_to_file` or `with_file_fallback`, and `build` panics.
 
 ```rust,ignore
 use nominal_streaming::write_stream::Transport;
@@ -58,10 +58,10 @@ use nominal_streaming::write_stream::Transport;
 let stream = NominalDatasetStreamBuilder::new()
     .stream_to_core(token, dataset_rid, handle)
     .with_options(NominalStreamOpts::default().with_transport(Transport::V2Grpc))
-    .build();
+    .try_build()?;
 ```
 
-Its options are in [`WriteStreamOpts`](write_stream::WriteStreamOpts). The guide's [Choose the transport](https://github.com/nominal-io/nominal-streaming/blob/main/docs/guides/configure.md#choose-the-transport) section lists its requirements and what it doesn't do yet. To measure what a transport sustains, run the `write_stream_bench` example: `cargo run --release --example write_stream_bench -- --help`.
+Its options are in [`WriteStreamOpts`](write_stream::WriteStreamOpts). The default of 4 gRPC streams holds about 3,400 channels: see [`WriteStreamOpts::streams`](write_stream::WriteStreamOpts::streams). Points that the client or the server refuses are dropped and reported through [`NominalStreamListener::on_write_stream_event`](listener::NominalStreamListener::on_write_stream_event). The guide's [Choose the transport](https://github.com/nominal-io/nominal-streaming/blob/main/docs/guides/configure.md#choose-the-transport) section lists its requirements and what it doesn't do yet. To measure what a transport sustains, run the `write_stream_bench` example: `cargo run --release --example write_stream_bench -- --help`.
 
 Once we have a Stream, we can construct a Writer and send values to it:
 

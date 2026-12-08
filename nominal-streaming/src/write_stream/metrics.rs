@@ -180,40 +180,58 @@ fn percentile(buckets: &[u64; LATENCY_BUCKETS], quantile: f64) -> Option<Duratio
     )))
 }
 
-/// A point-in-time copy of the v2 transport's counters.
+/// A copy of the v2 transport's counters.
 ///
-/// Counters are totals since the stream was built. Take two snapshots to get a rate. Latency
-/// percentiles cover the stream's whole life and come from a histogram: each is the upper edge
-/// of its bucket, at most 1/16 above the true value.
+/// Counters are totals since the stream was built. Take two snapshots to get a rate. The
+/// counters are read one after another, so a snapshot taken while the stream is busy can be a
+/// chunk apart between fields.
+///
+/// Every point handed to the stream ends up in exactly one of `points_acked`, `dropped_points`
+/// and `client_rejected_points`.
+///
+/// The latency percentiles cover the accepted chunks of the stream's whole life. Each latency
+/// runs from a chunk's latest send to its acceptance, so time spent queued or waiting for
+/// replay is not in it. They come from a histogram: a percentile is the upper edge of its
+/// bucket, at most 1/16 above the true value. Latencies of 2^32 µs (about 71 minutes) or more
+/// are all reported as that.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub struct WriteStreamMetricsSnapshot {
-    /// Points in chunks written to a stream, counted once however often they are replayed.
+    /// Points in chunks handed to a call, counted once however often they are replayed.
     pub points_sent: u64,
-    /// Encoded chunk bytes written, before compression, counted once.
+    /// Encoded bytes of those chunks, before compression, counted once.
     pub bytes_sent: u64,
+    /// Chunks handed to a call, counted once. Schema declarations are not counted.
     pub messages_sent: u64,
     /// Points in chunks the server accepted.
     pub points_acked: u64,
+    /// Encoded bytes of those chunks, before compression.
     pub bytes_acked: u64,
+    /// Chunks the server accepted.
     pub messages_acked: u64,
-    /// Messages sent and not yet answered, across all streams.
+    /// Messages sent and not yet answered, across all streams: chunks and schema declarations.
     pub in_flight_messages: u64,
-    /// Bytes held of the global budget: queued, in flight or waiting for replay.
+    /// Bytes held of the global budget: chunks queued, in flight or waiting for replay.
     pub in_flight_bytes: u64,
-    /// Streams opened to replace one that ended.
+    /// Calls opened to replace one that ended, whatever the reason: every call after a
+    /// stream's first.
     pub reconnects: u64,
-    /// Streams that ended with an error.
+    /// Calls that ended abnormally: one for each
+    /// [`StreamError`](crate::listener::WriteStreamEvent::StreamError) event. Routine ends are
+    /// not counted.
     pub stream_errors: u64,
-    /// Chunks written again on a new stream.
+    /// Chunks sent again on a new call, counted every time.
     pub replayed_messages: u64,
-    /// Chunks the server rejected, plus chunks dropped as the head of a failed stream.
+    /// Chunks dropped after they were built, whatever the reason: the server rejected the chunk
+    /// or a schema it uses, a call ended on it, or its stream's task stopped.
     pub rejected_messages: u64,
     /// Points in those chunks.
     pub dropped_points: u64,
     /// Points refused on the client before being sent (limit checks, schema budget).
     pub client_rejected_points: u64,
+    /// `None` until a chunk has been accepted.
     pub ack_latency_p50: Option<std::time::Duration>,
+    /// `None` until a chunk has been accepted.
     pub ack_latency_p99: Option<std::time::Duration>,
 }
 

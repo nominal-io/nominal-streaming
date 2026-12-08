@@ -492,15 +492,20 @@ impl Row<'_> {
             text.push_str(&format!(" | cpu {cpu:.0}%, rss {}", bytes(rss)));
         }
         if let Some(v2) = &sample.v2 {
+            // `in_flight_messages` counts schema declarations as well as chunks. The other
+            // message counters count chunks only, and `rejected_messages` counts every chunk
+            // the transport dropped, whatever the reason.
             text.push_str(&format!(
-                "\n{:16}v2 in flight {} msgs {} | ack p50 {} p99 {} | reconnects {}, replayed {}, \
-                 rejected {} msgs, dropped {} pts, client-rejected {} pts",
+                "\n{:16}v2 in flight {} msgs, budget held {} | ack p50 {} p99 {} | reconnects {}, \
+                 stream errors {}, replayed {} chunks | dropped {} chunks ({} pts), refused \
+                 before sending {} pts",
                 "",
                 v2.in_flight_messages,
                 bytes(v2.in_flight_bytes),
                 latency(v2.ack_latency_p50),
                 latency(v2.ack_latency_p99),
                 v2.reconnects,
+                v2.stream_errors,
                 v2.replayed_messages,
                 v2.rejected_messages,
                 group(v2.dropped_points),
@@ -595,9 +600,21 @@ fn bytes(n: u64) -> String {
     }
 }
 
-/// An acknowledgement latency. The library reports the upper bound of a histogram bucket.
+/// The largest acknowledgement latency the library reports: 2^32 microseconds, about 71
+/// minutes.
+///
+/// The last bucket of its histogram is open-ended, so this value stands for every latency from
+/// that bucket's start (31/32 of it, about 69 minutes) upwards, and is not an upper bound.
+const ACK_LATENCY_CEILING: Duration = Duration::from_micros(1 << 32);
+
+/// An acknowledgement latency. The library reports the upper bound of a histogram bucket,
+/// except for the last bucket: see [`ACK_LATENCY_CEILING`].
 fn latency(latency: Option<Duration>) -> String {
     match latency {
+        Some(latency) if latency >= ACK_LATENCY_CEILING => {
+            let start = ACK_LATENCY_CEILING.as_secs_f64() * 31.0 / 32.0;
+            format!(">={:.0} min", (start / 60.0).floor())
+        }
         Some(latency) => format!("<={:.1} ms", latency.as_secs_f64() * 1e3),
         None => "-".to_string(),
     }
@@ -860,20 +877,23 @@ impl Summary<'_> {
             ),
             Some(v2) => {
                 println!(
-                    "v2          {} messages acked, {} per message; ack latency p50 {}, p99 {}",
+                    "v2          {} chunks acked, {} per chunk; ack latency p50 {}, p99 {}, from \
+                     a chunk's latest send",
                     group(v2.messages_acked),
                     bytes(v2.bytes_acked / v2.messages_acked.max(1)),
                     latency(v2.ack_latency_p50),
                     latency(v2.ack_latency_p99),
                 );
                 println!(
-                    "            in flight at most {} messages and {} of the {} budget",
+                    "            at most {} messages unanswered at once (chunks and schema \
+                     declarations), and {} of the {} byte budget held",
                     self.peaks.in_flight_messages,
                     bytes(self.peaks.in_flight_bytes),
                     bytes(self.config.opts.write_stream.max_in_flight_bytes as u64),
                 );
                 println!(
-                    "            {} reconnects, {} stream errors, {} messages replayed",
+                    "            {} reconnects, routine ones included; {} stream errors; {} \
+                     chunks sent again",
                     v2.reconnects, v2.stream_errors, v2.replayed_messages
                 );
             }
@@ -929,16 +949,20 @@ impl Summary<'_> {
         let mut parts = Vec::new();
         match &end.v2 {
             Some(v2) => {
+                // `rejected_messages` is every chunk the transport built and then dropped: the
+                // server rejected it or a schema it uses, a stream ended on it, or its stream's
+                // task stopped. The listener's error lines say which.
                 if v2.dropped_points > 0 {
                     parts.push(format!(
-                        "{} points in {} messages the server rejected or a failed stream ended on",
+                        "{} points in {} chunks the transport dropped",
                         group(v2.dropped_points),
                         group(v2.rejected_messages)
                     ));
                 }
                 if v2.client_rejected_points > 0 {
                     parts.push(format!(
-                        "{} points refused by the client before sending",
+                        "{} points the client refused before sending (a limit, or no room for \
+                         their schema)",
                         group(v2.client_rejected_points)
                     ));
                 }
@@ -1102,6 +1126,65 @@ mod tests {
         assert!(csv.ends_with(",0,0,,,0,0,0,0,0,0"), "{csv}");
         assert!(row.text().contains("v2 in flight 0 msgs"));
         assert!(row.text().contains("acked 0/s"));
+    }
+
+    #[test]
+    fn a_v2_row_names_what_each_counter_counts() {
+        let mut v2 = WriteStreamMetricsSnapshot::default();
+        v2.in_flight_messages = 3;
+        v2.in_flight_bytes = 2_048;
+        v2.reconnects = 5;
+        v2.stream_errors = 4;
+        v2.replayed_messages = 6;
+        v2.rejected_messages = 2;
+        v2.dropped_points = 30;
+        v2.client_rejected_points = 7;
+        v2.ack_latency_p50 = Some(Duration::from_micros(1 << 10));
+        v2.ack_latency_p99 = Some(Duration::from_micros(1 << 32));
+        let previous = Sample::default();
+        let sample = Sample {
+            at: Duration::from_secs(1),
+            pushed: 100,
+            lost: 37,
+            v2: Some(v2),
+            ..Sample::default()
+        };
+        let row = Row {
+            phase: Phase::Run,
+            seconds: 1.0,
+            workers: 1,
+            target_rate: None,
+            previous: &previous,
+            sample: &sample,
+            longest_push: Duration::ZERO,
+            cpu_percent: None,
+            rss_bytes: None,
+        };
+        let text = row.text();
+        assert!(
+            text.contains("v2 in flight 3 msgs, budget held 2.0 KiB"),
+            "{text}"
+        );
+        assert!(text.contains("ack p50 <=1.0 ms p99 >=69 min"), "{text}");
+        assert!(
+            text.contains("reconnects 5, stream errors 4, replayed 6 chunks"),
+            "{text}"
+        );
+        assert!(
+            text.contains("dropped 2 chunks (30 pts), refused before sending 7 pts"),
+            "{text}"
+        );
+        assert!(text.contains("backlog 63, lost 37"), "{text}");
+    }
+
+    #[test]
+    fn the_last_latency_bucket_is_not_shown_as_an_upper_bound() {
+        assert_eq!(latency(None), "-");
+        assert_eq!(
+            latency(Some(Duration::from_micros(1 << 24))),
+            "<=16777.2 ms"
+        );
+        assert_eq!(latency(Some(ACK_LATENCY_CEILING)), ">=69 min");
     }
 
     #[test]

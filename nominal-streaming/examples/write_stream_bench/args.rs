@@ -400,11 +400,15 @@ TRANSPORT
     --dispatchers <n>            Requests sent at once [default: {dispatchers}]
     --max-buffered-requests <n>  Requests that may wait for a dispatcher [default: {buffered}]
   v2-grpc only
-    --streams <K>                WriteStream calls kept open [default: {streams}]
-    --window <W>                 Unanswered messages per stream [default: {window}]
-    --chunk-bytes <S>            Target size of one encoded chunk [default: {chunk}]
-    --budget-bytes <B>           Bytes queued, in flight or waiting for replay before push()
-                                 blocks [default: {budget}]
+    --streams <K>                gRPC streams in the pool. A channel is pinned to one of them by
+                                 a hash, and each holds at most 1,000 schemas (channel + tags +
+                                 type), so use at least schemas / 850 [default: {streams}]
+    --window <W>                 Messages sent and unanswered per stream, schema declarations
+                                 included [default: {window}]
+    --chunk-bytes <S>            Size a chunk is closed before it would pass. Every flush also
+                                 closes its chunks, so they are often smaller [default: {chunk}]
+    --budget-bytes <B>           Encoded chunk bytes built and not yet answered before the
+                                 stream takes no more, and push() waits [default: {budget}]
     --compression <codec>        none or gzip [default: none]
   --target core only
     --runtime-threads <n>        Tokio worker threads [default: {runtime_threads}]
@@ -438,7 +442,10 @@ OUTPUT
     --log <directive>            Print the library's log, for example warn or debug
     --drain-timeout <secs>       Stop waiting for points to be acknowledged after this long, and
                                  exit with status 3 [default: wait without limit, as dropping a
-                                 stream does]
+                                 stream does]. It covers the waits after the last push and
+                                 before a type change, not a push() that blocks: on v2-grpc a
+                                 server that stops answering holds the writers for as long as it
+                                 does, past --duration, and the rows keep showing it.
     --list-profiles              Describe the profiles
     -h, --help                   Print this
 
@@ -456,8 +463,25 @@ WHAT IS REPORTED
     delivered     Points the target took: requests answered or written on v1-http, points
                   acknowledged on v2-grpc. Backlog is what was pushed and has no answer yet.
     lost          Points in failed v1 requests, or dropped or refused on v2-grpc.
-    v2            In-flight messages and bytes, acknowledgement latency (upper bounds, over
-                  the whole run), reconnects, replayed and rejected messages.
+    v2            From the stream's own counters (write_stream_metrics):
+                  in flight      Messages sent and unanswered now, schema declarations included.
+                  budget held    Bytes of --budget-bytes in use now.
+                  ack p50, p99   Time from a chunk's latest send to its acceptance, over the
+                                 whole run. Each is the upper edge of a histogram bucket, at
+                                 most 1/16 above the true value; 69 minutes and above is one
+                                 bucket, shown as >=69 min (4294967.296 in the CSV). Time a
+                                 chunk waited to be sent, or to be sent again, is not in it.
+                  reconnects     gRPC streams opened after a stream's first, routine ones
+                                 included.
+                  stream errors  gRPC streams that ended abnormally. A routine end isn't one.
+                  replayed       Chunks sent again on a new gRPC stream. If the server had
+                                 written one before the stream ended, its points are duplicated.
+                  dropped        Chunks the transport built and then dropped, and their points:
+                                 the server rejected the chunk or a schema it uses, a stream
+                                 ended on it, or its stream's task stopped.
+                  refused        Points the client dropped before sending: a value or channel
+                                 over a limit, a missing or out-of-range timestamp, or no room
+                                 for the channel's schema.
     cpu, rss      Of this process: from /proc on Linux and from ps elsewhere.
     drain         After the last push: how long until every point had an answer, then how long
                   dropping the stream took.

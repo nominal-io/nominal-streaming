@@ -120,9 +120,14 @@ pub struct NominalStreamOpts {
     ///
     /// With [`Transport::V2Grpc`], `max_buffered_requests` and `request_dispatcher_tasks` are
     /// not used: [`WriteStreamOpts`] sizes the stream pool instead. File fallback and
-    /// `stream_to_file` can't be combined with it yet.
+    /// `stream_to_file` can't be combined with it yet:
+    /// [`NominalDatasetStreamBuilder::try_build`] returns an error for either.
+    ///
+    /// Only the builder reads this option. [`NominalDatasetStream::new_with_consumer`] sends
+    /// through the consumer it is given, whatever the transport.
     pub transport: Transport,
-    /// Options for [`Transport::V2Grpc`]. Ignored by the v1 transport.
+    /// Options for [`Transport::V2Grpc`]. Ignored by the v1 transport. With the v2 transport,
+    /// [`NominalDatasetStreamBuilder::try_build`] returns an error if they are out of range.
     pub write_stream: WriteStreamOpts,
 }
 
@@ -187,11 +192,14 @@ impl NominalStreamOpts {
         self
     }
 
+    /// Sets [`transport`](Self::transport): how the Core path sends points.
     pub fn with_transport(mut self, transport: Transport) -> Self {
         self.transport = transport;
         self
     }
 
+    /// Sets [`write_stream`](Self::write_stream): the options of [`Transport::V2Grpc`], which
+    /// the v1 transport ignores.
     pub fn with_write_stream_opts(mut self, write_stream: WriteStreamOpts) -> Self {
         self.write_stream = write_stream;
         self
