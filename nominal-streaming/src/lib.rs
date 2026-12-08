@@ -50,6 +50,19 @@ For example:
 
 (See below for a [full example](#example-streaming-from-memory-to-nominal-core-with-file-fallback), that also shows how to create the `token`, `dataset_rid`, and `handle` values above.)
 
+A stream to Nominal Core sends HTTP requests by default. The experimental `v2-grpc` transport sends over pipelined gRPC streams instead, with an acknowledgement per message and replay of unacknowledged messages on reconnect. It can't be combined with a file yet, and delivery is at-least-once:
+
+```rust,ignore
+use nominal_streaming::write_stream::Transport;
+
+let stream = NominalDatasetStreamBuilder::new()
+    .stream_to_core(token, dataset_rid, handle)
+    .with_options(NominalStreamOpts::default().with_transport(Transport::V2Grpc))
+    .build();
+```
+
+Its options are in [`WriteStreamOpts`](write_stream::WriteStreamOpts). The guide's [Choose the transport](https://github.com/nominal-io/nominal-streaming/blob/main/docs/guides/configure.md#choose-the-transport) section lists its requirements and what it doesn't do yet. To measure what a transport sustains, run the `write_stream_bench` example: `cargo run --release --example write_stream_bench -- --help`.
+
 Once we have a Stream, we can construct a Writer and send values to it:
 
 ```rust,ignore
