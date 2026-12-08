@@ -6,9 +6,20 @@
 //! only ever continues in a later chunk, no chunk holds a schema twice and a channel's pieces
 //! come out in point order.
 //!
-//! A chunk's encoded size is tracked while it is filled. Each point's size is taken from prost
-//! when the point is added, and the sizes of the messages wrapped around the columns follow from
-//! those (`channel_data_len`), so deciding where to split never means measuring a chunk again.
+//! A chunk's encoded size is tracked while it is filled. Each point's size is worked out when
+//! the point is added, and the sizes of the messages wrapped around the columns follow from
+//! those (`ChannelDataLens`), so deciding where to split never means measuring a chunk again.
+//!
+//! The chunk is encoded here rather than by the generated `WriteChunk::encode`. The proto
+//! declares the scalar columns as plain proto3 `repeated double` / `int64` / `uint64`, which are
+//! packed on the wire, but the generated Rust marks them `packed = "false"` and would write a
+//! field key in front of every value. Writing them as packed runs saves that byte per value.
+//! Either form decodes to the same message, with the generated types too.
+//!
+//! Measured on full columns, where a timestamp is about 14 bytes: a double point is 21.7 bytes
+//! (22.7 with a key per value), a small int 16.4 (17.4), and a `double[999]` 8012 (9008). The
+//! run's own key and length make a column of one value a byte longer than it was, and a column
+//! of two the same size.
 
 use std::collections::HashMap;
 use std::mem;
@@ -26,29 +37,23 @@ use nominal_api::tonic::io::nominal::scout::api::proto::StringArrayPoint;
 use nominal_api::tonic::io::nominal::scout::api::proto::StringPoint;
 use nominal_api::tonic::io::nominal::scout::api::proto::StructPoint;
 use nominal_api::tonic::io::nominal::scout::api::proto::Uint64Point;
-use nominal_api::tonic::nominal::channel_writer::v2::channel_data::Data;
 use nominal_api::tonic::nominal::channel_writer::v2::values;
-use nominal_api::tonic::nominal::channel_writer::v2::ChannelData;
 use nominal_api::tonic::nominal::channel_writer::v2::ChannelType;
 use nominal_api::tonic::nominal::channel_writer::v2::DoubleArray;
 use nominal_api::tonic::nominal::channel_writer::v2::DoubleArrays;
 use nominal_api::tonic::nominal::channel_writer::v2::Doubles;
 use nominal_api::tonic::nominal::channel_writer::v2::Ints;
-use nominal_api::tonic::nominal::channel_writer::v2::PointData;
 use nominal_api::tonic::nominal::channel_writer::v2::StringArray;
 use nominal_api::tonic::nominal::channel_writer::v2::StringArrays;
 use nominal_api::tonic::nominal::channel_writer::v2::Strings;
 use nominal_api::tonic::nominal::channel_writer::v2::Structs;
 use nominal_api::tonic::nominal::channel_writer::v2::Uint64s;
-use nominal_api::tonic::nominal::channel_writer::v2::Values;
-use nominal_api::tonic::nominal::channel_writer::v2::WriteChunk;
-use nominal_api::tonic::nominal::domains::v1::axis_values::Domain;
-use nominal_api::tonic::nominal::domains::v1::AxisValues;
-use nominal_api::tonic::nominal::domains::v1::TimeAxisValues;
 use prost::encoding;
+use prost::encoding::encode_key;
+use prost::encoding::encode_varint;
 use prost::encoding::encoded_len_varint;
 use prost::encoding::key_len;
-use prost::Message;
+use prost::encoding::WireType;
 
 use crate::types::ChannelDescriptor;
 use crate::write_stream::limits::check_double_array;
@@ -89,14 +94,18 @@ const AXIS_VALUES_TIME: u32 = 1;
 const TIME_AXIS_VALUES_TIMESTAMPS: u32 = 1;
 /// Every column message (`Doubles`, `Strings`, `DoubleArrays`, ...) has its one field at 1.
 const COLUMN_VALUES: u32 = 1;
+/// `DoubleArray.values`, the elements of one array.
+const ARRAY_VALUES: u32 = 1;
 
-/// The most `channel_data_len` adds to its columns: seven one-byte field keys, six length
-/// prefixes of up to five bytes, and a schema id of up to five bytes.
+/// The most that is wrapped around a column's timestamps and values: eight one-byte field keys,
+/// seven length prefixes of up to five bytes, and a schema id of up to five bytes. A packed
+/// column has all of them. The others have a key and a length less, since their values carry
+/// their own.
 ///
 /// Reserved for the open column when deciding whether a point still fits, which keeps that
 /// decision to an addition and a comparison per point. A chunk therefore closes at most this
 /// many bytes early.
-const MAX_CHANNEL_DATA_OVERHEAD: usize = 7 + 6 * 5 + 5;
+const MAX_CHANNEL_DATA_OVERHEAD: usize = 8 + 7 * 5 + 5;
 
 /// Points the builder refused, with the reason. They were never sent.
 #[derive(Debug)]
@@ -127,6 +136,9 @@ pub(crate) struct BuildOutput {
 /// and reported in [`BuildOutput::rejected`]:
 ///
 /// - A channel whose schema the registry refuses loses all of its points.
+/// - So does a channel whose schema the server has refused for good
+///   ([`SchemaEntry::refuse`]). Its declaration would be refused again, and that takes down
+///   every chunk the channel is in, with the other channels' points.
 /// - A point that breaks a per-value limit is dropped on its own.
 /// - A point without a timestamp is dropped. The v2 format pairs timestamps and values by index
 ///   and requires as many of one as of the other, so it has no way to carry such a point, and
@@ -195,7 +207,17 @@ impl Build<'_> {
         if points.is_empty() {
             return;
         }
-        match self.registry.get_or_register(&descriptor, P::CHANNEL_TYPE) {
+        let schema = self
+            .registry
+            .get_or_register(&descriptor, P::CHANNEL_TYPE)
+            // A schema the registry knows may since have been refused by the server. That is
+            // read here on every build and not kept with the registry's answer, because a
+            // session sets it from its own thread whenever the server's refusal arrives.
+            .and_then(|schema| match schema.refusal() {
+                Some(reason) => Err(WriteStreamError::DeclarationRejected(reason.to_owned())),
+                None => Ok(schema),
+            });
+        match schema {
             Ok(schema) => {
                 self.open[schema.stream_index].pack(&schema, points, &mut self.output);
             }
@@ -222,24 +244,39 @@ trait ColumnPoint: Sized {
     const CHANNEL_TYPE: ChannelType;
     /// The field number of this column in the `Values` oneof.
     const VALUES_ARM: u32;
+    /// Whether the column is written as one packed run of scalars: a single field key and
+    /// length, then the values back to back. The other columns write a key and a length in
+    /// front of every value.
+    const PACKED: bool;
 
     /// Takes the point apart without copying its value.
     fn into_parts(self) -> (Option<Timestamp>, Self::Value);
     /// Checks the proto's per-value rules for this column.
     fn check(value: &Self::Value) -> Result<(), PointViolation>;
-    /// The bytes `value` adds to its encoded column, with its field key.
-    ///
-    /// The generated code does not pack the scalar columns (`packed = "false"`), so each scalar
-    /// carries its own key. The tests compare the tracked sizes with the encoding, and fail if
-    /// that ever changes.
+    /// The bytes `value` adds to its column: the bare value in a packed column, the value with
+    /// its key and length in the others. `ClosedPiece::encode` writes exactly this many.
     fn encoded_len(value: &Self::Value) -> usize;
     fn into_values(column: Vec<Self::Value>) -> values::Values;
+
+    /// The encoded size of a column message whose values add up to `value_bytes`.
+    ///
+    /// For a packed column this is where the run's own key and length come in. The length
+    /// prefix grows with the run, so it is added here for the run as a whole and never per
+    /// value.
+    fn column_len(value_bytes: usize) -> usize {
+        if Self::PACKED {
+            packed_len(COLUMN_VALUES, value_bytes)
+        } else {
+            value_bytes
+        }
+    }
 }
 
 impl ColumnPoint for DoublePoint {
     type Value = f64;
     const CHANNEL_TYPE: ChannelType = ChannelType::Double;
     const VALUES_ARM: u32 = 1;
+    const PACKED: bool = true;
 
     fn into_parts(self) -> (Option<Timestamp>, f64) {
         (self.timestamp, self.value)
@@ -249,8 +286,8 @@ impl ColumnPoint for DoublePoint {
         Ok(())
     }
 
-    fn encoded_len(value: &f64) -> usize {
-        encoding::double::encoded_len(COLUMN_VALUES, value)
+    fn encoded_len(_: &f64) -> usize {
+        mem::size_of::<f64>()
     }
 
     fn into_values(values: Vec<f64>) -> values::Values {
@@ -262,6 +299,7 @@ impl ColumnPoint for StringPoint {
     type Value = String;
     const CHANNEL_TYPE: ChannelType = ChannelType::String;
     const VALUES_ARM: u32 = 2;
+    const PACKED: bool = false;
 
     fn into_parts(self) -> (Option<Timestamp>, String) {
         (self.timestamp, self.value)
@@ -284,6 +322,7 @@ impl ColumnPoint for IntegerPoint {
     type Value = i64;
     const CHANNEL_TYPE: ChannelType = ChannelType::Int64;
     const VALUES_ARM: u32 = 3;
+    const PACKED: bool = true;
 
     fn into_parts(self) -> (Option<Timestamp>, i64) {
         (self.timestamp, self.value)
@@ -294,7 +333,9 @@ impl ColumnPoint for IntegerPoint {
     }
 
     fn encoded_len(value: &i64) -> usize {
-        encoding::int64::encoded_len(COLUMN_VALUES, value)
+        // An int64 goes on the wire as the varint of its two's complement, so a negative value
+        // takes ten bytes.
+        encoded_len_varint(*value as u64)
     }
 
     fn into_values(values: Vec<i64>) -> values::Values {
@@ -306,6 +347,7 @@ impl ColumnPoint for Uint64Point {
     type Value = u64;
     const CHANNEL_TYPE: ChannelType = ChannelType::Uint64;
     const VALUES_ARM: u32 = 4;
+    const PACKED: bool = true;
 
     fn into_parts(self) -> (Option<Timestamp>, u64) {
         (self.timestamp, self.value)
@@ -316,7 +358,7 @@ impl ColumnPoint for Uint64Point {
     }
 
     fn encoded_len(value: &u64) -> usize {
-        encoding::uint64::encoded_len(COLUMN_VALUES, value)
+        encoded_len_varint(*value)
     }
 
     fn into_values(values: Vec<u64>) -> values::Values {
@@ -328,6 +370,9 @@ impl ColumnPoint for DoubleArrayPoint {
     type Value = DoubleArray;
     const CHANNEL_TYPE: ChannelType = ChannelType::DoubleArray;
     const VALUES_ARM: u32 = 5;
+    // The column is a list of `DoubleArray` messages. It is each array's elements that are
+    // packed, inside its message.
+    const PACKED: bool = false;
 
     fn into_parts(self) -> (Option<Timestamp>, DoubleArray) {
         (self.timestamp, DoubleArray { values: self.value })
@@ -338,7 +383,7 @@ impl ColumnPoint for DoubleArrayPoint {
     }
 
     fn encoded_len(array: &DoubleArray) -> usize {
-        encoding::message::encoded_len(COLUMN_VALUES, array)
+        delimited_len(COLUMN_VALUES, double_array_len(array))
     }
 
     fn into_values(arrays: Vec<DoubleArray>) -> values::Values {
@@ -350,6 +395,7 @@ impl ColumnPoint for StringArrayPoint {
     type Value = StringArray;
     const CHANNEL_TYPE: ChannelType = ChannelType::StringArray;
     const VALUES_ARM: u32 = 6;
+    const PACKED: bool = false;
 
     fn into_parts(self) -> (Option<Timestamp>, StringArray) {
         (self.timestamp, StringArray { values: self.value })
@@ -372,6 +418,7 @@ impl ColumnPoint for StructPoint {
     type Value = String;
     const CHANNEL_TYPE: ChannelType = ChannelType::Struct;
     const VALUES_ARM: u32 = 7;
+    const PACKED: bool = false;
 
     fn into_parts(self) -> (Option<Timestamp>, String) {
         (self.timestamp, self.json_string)
@@ -396,7 +443,7 @@ struct Piece<P: ColumnPoint> {
     values: Vec<P::Value>,
     /// The encoded size of `timestamps`, as entries of `TimeAxisValues.timestamps`.
     timestamp_bytes: usize,
-    /// The encoded size of `values`, as entries of their column.
+    /// What `values` add to their column: the sum of `ColumnPoint::encoded_len` over them.
     value_bytes: usize,
 }
 
@@ -443,10 +490,11 @@ impl<P: ColumnPoint> Piece<P> {
 struct OpenChunk {
     stream_index: usize,
     target_bytes: usize,
-    channels: Vec<ChannelData>,
-    /// One entry per element of `channels`.
+    /// The pieces that are finished, each one `ChannelData` of the chunk.
+    closed: Vec<ClosedPiece>,
+    /// One entry per element of `closed`.
     built: Vec<ChunkChannel>,
-    /// The encoded size of a `WriteChunk` holding `channels`.
+    /// The encoded size of a `WriteChunk` holding `closed`.
     bytes: usize,
     points: usize,
 }
@@ -456,7 +504,7 @@ impl OpenChunk {
         Self {
             stream_index,
             target_bytes,
-            channels: Vec::new(),
+            closed: Vec::new(),
             built: Vec::new(),
             bytes: 0,
             points: 0,
@@ -511,7 +559,7 @@ impl OpenChunk {
     /// without breaking a limit or passing the byte target.
     fn has_room<P: ColumnPoint>(&self, piece: &Piece<P>, point_len: usize) -> bool {
         piece.len() < MAX_VALUES_PER_COLUMN
-            && self.channels.len() < MAX_CHANNELS_PER_CHUNK
+            && self.closed.len() < MAX_CHANNELS_PER_CHUNK
             && self.bytes
                 + MAX_CHANNEL_DATA_OVERHEAD
                 + piece.timestamp_bytes
@@ -542,25 +590,20 @@ impl OpenChunk {
         if points == 0 {
             return;
         }
-        self.bytes += channel_data_len(
+        let lens = ChannelDataLens::new(
             schema.id,
             P::VALUES_ARM,
             piece.timestamp_bytes,
-            piece.value_bytes,
+            P::column_len(piece.value_bytes),
         );
+        self.bytes += lens.entry();
         self.points += points;
-        self.channels.push(ChannelData {
+        self.closed.push(ClosedPiece {
             schema_id: schema.id,
-            data: Some(Data::Points(PointData {
-                axes: Some(AxisValues {
-                    domain: Some(Domain::Time(TimeAxisValues {
-                        timestamps: piece.timestamps,
-                    })),
-                }),
-                values: Some(Values {
-                    values: Some(P::into_values(piece.values)),
-                }),
-            })),
+            values_arm: P::VALUES_ARM,
+            timestamps: piece.timestamps,
+            values: P::into_values(piece.values),
+            lens,
         });
         self.built.push(ChunkChannel {
             schema: Arc::clone(schema),
@@ -571,13 +614,15 @@ impl OpenChunk {
     /// Encodes the chunk and starts an empty one. Does nothing if the chunk is empty: a
     /// `WriteChunk` without channels fails validation.
     fn flush(&mut self, chunks: &mut Vec<BuiltChunk>) {
-        if self.channels.is_empty() {
+        if self.closed.is_empty() {
             return;
         }
-        let chunk = WriteChunk {
-            channels: mem::take(&mut self.channels),
-        };
-        let encoded = Bytes::from(chunk.encode_to_vec());
+        // The tracked size is the encoded size, so this is the one allocation the chunk needs,
+        // and `Bytes` takes it over without copying.
+        let mut encoded = Vec::with_capacity(self.bytes);
+        for piece in self.closed.drain(..) {
+            piece.encode(&mut encoded);
+        }
         debug_assert_eq!(
             encoded.len(),
             self.bytes,
@@ -585,7 +630,7 @@ impl OpenChunk {
         );
         chunks.push(BuiltChunk {
             stream_index: self.stream_index,
-            encoded,
+            encoded: Bytes::from(encoded),
             channels: mem::take(&mut self.built),
             points: mem::take(&mut self.points),
         });
@@ -593,30 +638,131 @@ impl OpenChunk {
     }
 }
 
-/// The encoded size of one `WriteChunk.channels` entry whose columns hold `timestamp_bytes` of
-/// encoded timestamps and `value_bytes` of encoded values.
+/// A piece that is finished: one `ChannelData` of the chunk being filled, held as columns until
+/// the chunk is encoded.
+struct ClosedPiece {
+    schema_id: SchemaId,
+    /// The field number of `values` in the `Values` oneof.
+    values_arm: u32,
+    timestamps: Vec<Timestamp>,
+    values: values::Values,
+    lens: ChannelDataLens,
+}
+
+impl ClosedPiece {
+    /// Appends this piece to `buf` as one `WriteChunk.channels` entry, `lens.entry()` bytes
+    /// long.
+    ///
+    /// A message's length is written in front of it, which is why the lengths were worked out
+    /// while the piece was filled.
+    fn encode(&self, buf: &mut Vec<u8>) {
+        let lens = &self.lens;
+        begin_delimited(WRITE_CHUNK_CHANNELS, lens.channel_data, buf);
+        encoding::uint32::encode(CHANNEL_DATA_SCHEMA_ID, &self.schema_id, buf);
+        begin_delimited(CHANNEL_DATA_POINTS, lens.point_data, buf);
+
+        begin_delimited(POINT_DATA_AXES, lens.axes, buf);
+        begin_delimited(AXIS_VALUES_TIME, lens.time, buf);
+        encoding::message::encode_repeated(TIME_AXIS_VALUES_TIMESTAMPS, &self.timestamps, buf);
+
+        begin_delimited(POINT_DATA_VALUES, lens.values, buf);
+        begin_delimited(self.values_arm, lens.column, buf);
+        match &self.values {
+            values::Values::Doubles(column) => {
+                encoding::double::encode_packed(COLUMN_VALUES, &column.values, buf);
+            }
+            values::Values::Ints(column) => {
+                encoding::int64::encode_packed(COLUMN_VALUES, &column.values, buf);
+            }
+            values::Values::Uint64s(column) => {
+                encoding::uint64::encode_packed(COLUMN_VALUES, &column.values, buf);
+            }
+            values::Values::Strings(column) => {
+                encoding::string::encode_repeated(COLUMN_VALUES, &column.values, buf);
+            }
+            values::Values::Structs(column) => {
+                encoding::string::encode_repeated(COLUMN_VALUES, &column.values, buf);
+            }
+            values::Values::DoubleArrays(column) => {
+                for array in &column.arrays {
+                    begin_delimited(COLUMN_VALUES, double_array_len(array), buf);
+                    encoding::double::encode_packed(ARRAY_VALUES, &array.values, buf);
+                }
+            }
+            values::Values::StringArrays(column) => {
+                encoding::message::encode_repeated(COLUMN_VALUES, &column.arrays, buf);
+            }
+        }
+    }
+}
+
+/// The encoded sizes of the messages nested in one `WriteChunk.channels` entry.
 ///
 /// The entry is `ChannelData { schema_id, points: PointData { axes: AxisValues { time:
-/// TimeAxisValues { timestamps } }, values: Values { <arm>: <column> { values } } } }`, and each
-/// level adds a field key and a length prefix to what it wraps.
-fn channel_data_len(
-    schema_id: SchemaId,
-    values_arm: u32,
-    timestamp_bytes: usize,
-    value_bytes: usize,
-) -> usize {
-    let axes = delimited_len(AXIS_VALUES_TIME, timestamp_bytes);
-    let values = delimited_len(values_arm, value_bytes);
-    let point_data =
-        delimited_len(POINT_DATA_AXES, axes) + delimited_len(POINT_DATA_VALUES, values);
-    let channel_data = encoding::uint32::encoded_len(CHANNEL_DATA_SCHEMA_ID, &schema_id)
-        + delimited_len(CHANNEL_DATA_POINTS, point_data);
-    delimited_len(WRITE_CHUNK_CHANNELS, channel_data)
+/// TimeAxisValues { timestamps } }, values: Values { <arm>: <column> } } }`, and each level adds
+/// a field key and a length prefix to what it wraps.
+#[derive(Debug, Clone, Copy)]
+struct ChannelDataLens {
+    /// `TimeAxisValues`: the encoded timestamps.
+    time: usize,
+    /// The column message (`Doubles`, `Strings`, ...): see `ColumnPoint::column_len`.
+    column: usize,
+    /// `AxisValues`.
+    axes: usize,
+    /// `Values`.
+    values: usize,
+    point_data: usize,
+    channel_data: usize,
+}
+
+impl ChannelDataLens {
+    fn new(schema_id: SchemaId, values_arm: u32, time: usize, column: usize) -> Self {
+        let axes = delimited_len(AXIS_VALUES_TIME, time);
+        let values = delimited_len(values_arm, column);
+        let point_data =
+            delimited_len(POINT_DATA_AXES, axes) + delimited_len(POINT_DATA_VALUES, values);
+        let channel_data = encoding::uint32::encoded_len(CHANNEL_DATA_SCHEMA_ID, &schema_id)
+            + delimited_len(CHANNEL_DATA_POINTS, point_data);
+        Self {
+            time,
+            column,
+            axes,
+            values,
+            point_data,
+            channel_data,
+        }
+    }
+
+    /// The size of the whole entry: what it adds to its `WriteChunk`.
+    fn entry(&self) -> usize {
+        delimited_len(WRITE_CHUNK_CHANNELS, self.channel_data)
+    }
 }
 
 /// The size of a length-delimited field holding `len` bytes: key, length prefix and content.
 fn delimited_len(tag: u32, len: usize) -> usize {
     key_len(tag) + encoded_len_varint(len as u64) + len
+}
+
+/// The size of a packed repeated field whose values take `value_bytes`. An empty one is left
+/// out of its message altogether.
+fn packed_len(tag: u32, value_bytes: usize) -> usize {
+    if value_bytes == 0 {
+        0
+    } else {
+        delimited_len(tag, value_bytes)
+    }
+}
+
+/// The encoded size of a `DoubleArray` message, with its elements packed.
+fn double_array_len(array: &DoubleArray) -> usize {
+    encoding::double::encoded_len_packed(ARRAY_VALUES, &array.values)
+}
+
+/// Writes the start of a length-delimited field: its key and the length of what follows.
+fn begin_delimited(tag: u32, len: usize, buf: &mut Vec<u8>) {
+    encode_key(tag, WireType::LengthDelimited, buf);
+    encode_varint(len as u64, buf);
 }
 
 /// How many of one channel's points broke each limit.
@@ -649,6 +795,7 @@ impl Violations {
 mod tests {
     use std::collections::HashSet;
     use std::ops::Range;
+    use std::thread;
 
     use nominal_api::tonic::io::nominal::scout::api::proto::ArrayPoints;
     use nominal_api::tonic::io::nominal::scout::api::proto::DoubleArrayPoints;
@@ -658,7 +805,16 @@ mod tests {
     use nominal_api::tonic::io::nominal::scout::api::proto::StringPoints;
     use nominal_api::tonic::io::nominal::scout::api::proto::StructPoints;
     use nominal_api::tonic::io::nominal::scout::api::proto::Uint64Points;
+    use nominal_api::tonic::nominal::channel_writer::v2::channel_data::Data;
+    use nominal_api::tonic::nominal::channel_writer::v2::ChannelData;
+    use nominal_api::tonic::nominal::channel_writer::v2::PointData;
     use nominal_api::tonic::nominal::channel_writer::v2::Schema;
+    use nominal_api::tonic::nominal::channel_writer::v2::Values;
+    use nominal_api::tonic::nominal::channel_writer::v2::WriteChunk;
+    use nominal_api::tonic::nominal::domains::v1::axis_values::Domain;
+    use nominal_api::tonic::nominal::domains::v1::AxisValues;
+    use nominal_api::tonic::nominal::domains::v1::TimeAxisValues;
+    use prost::Message;
 
     use super::*;
     use crate::write_stream::limits::MAX_ARRAY_ELEMENTS;
@@ -1090,7 +1246,7 @@ mod tests {
 
     #[test]
     fn splits_a_column_at_the_value_cap() {
-        // Small ints are about 17 bytes a point, so the byte target is far away.
+        // Small ints are about 16 bytes a point, so the byte target is far away.
         let target = 16 * MIB;
         let points = 2 * MAX_VALUES_PER_COLUMN + 1;
         let input = HashMap::from([(name(0), ints((0..points).map(|i| (at(i), i as i64))))]);
@@ -1112,11 +1268,43 @@ mod tests {
             })
             .collect();
         assert_eq!(sent, (0..points as i64).collect::<Vec<_>>());
+
+        // The other packed columns end at the same cap.
+        let output = builder(1, target).build(HashMap::from([(name(1), doubles(0..points))]));
+        assert!(output.rejected.is_empty());
+        assert_eq!(check_chunks(&output, target), points);
+        let sizes: Vec<_> = output.chunks.iter().map(|chunk| chunk.points).collect();
+        assert_eq!(sizes, [MAX_VALUES_PER_COLUMN, MAX_VALUES_PER_COLUMN, 1]);
+        assert_eq!(
+            sent_doubles(&sent_by_channel(&output)["channel.1"]),
+            expected_doubles(0..points)
+        );
+
+        let input = uints((0..points).map(|i| (at(i), u64::MAX - i as u64)));
+        let output = builder(1, target).build(HashMap::from([(name(2), input)]));
+        assert!(output.rejected.is_empty());
+        assert_eq!(check_chunks(&output, target), points);
+        let sizes: Vec<_> = output.chunks.iter().map(|chunk| chunk.points).collect();
+        assert_eq!(sizes, [MAX_VALUES_PER_COLUMN, MAX_VALUES_PER_COLUMN, 1]);
+        let sent: Vec<u64> = output
+            .chunks
+            .iter()
+            .flat_map(decode)
+            .flat_map(|sent| match sent.values {
+                values::Values::Uint64s(column) => column.values,
+                other => panic!("expected uints, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            (0..points as u64).map(|i| u64::MAX - i).collect::<Vec<_>>()
+        );
     }
 
     #[test]
     fn splits_one_large_channel_by_bytes() {
-        // 50k doubles are about 1.1 MB: under the value cap, over the default 1 MiB target.
+        // 50k doubles are 1,086,230 bytes at 21.7 a point: within the value cap, and 3.6% over
+        // the default 1 MiB target.
         let builder = ChunkBuilder::new(
             &ResourceIdentifier::new(DATASET).unwrap(),
             &WriteStreamOpts::default().with_streams(1),
@@ -1605,32 +1793,118 @@ mod tests {
         );
     }
 
+    /// The message the generated types hold for these points under one schema id. Its
+    /// `encode_to_vec` is how chunks were written before the scalar columns were packed.
+    fn generated_chunk<P: ColumnPoint>(id: SchemaId, points: Vec<P>) -> WriteChunk {
+        let (timestamps, values) = points
+            .into_iter()
+            .map(|point| {
+                let (timestamp, value) = point.into_parts();
+                (timestamp.unwrap(), value)
+            })
+            .unzip();
+        WriteChunk {
+            channels: vec![ChannelData {
+                schema_id: id,
+                data: Some(Data::Points(PointData {
+                    axes: Some(AxisValues {
+                        domain: Some(Domain::Time(TimeAxisValues { timestamps })),
+                    }),
+                    values: Some(Values {
+                        values: Some(P::into_values(values)),
+                    }),
+                })),
+            }],
+        }
+    }
+
     /// Packs `points` into one chunk for a schema with this id, and returns the size tracked
-    /// for it and its encoded size.
-    fn tracked_and_encoded<P: ColumnPoint>(id: SchemaId, points: Vec<P>) -> (usize, usize) {
+    /// for the chunk and its bytes.
+    fn pack_one<P: ColumnPoint>(id: SchemaId, points: Vec<P>) -> (usize, Bytes) {
         let mut open = OpenChunk::new(0, usize::MAX / 2);
         let mut output = BuildOutput::default();
         open.pack(&schema_for_test(id), points, &mut output);
         let tracked = open.bytes;
         open.flush(&mut output.chunks);
+        assert!(output.rejected.is_empty());
         assert_eq!(output.chunks.len(), 1);
-        (tracked, output.chunks[0].encoded.len())
+        (tracked, output.chunks.remove(0).encoded)
+    }
+
+    /// Packs `points` into one chunk for a schema with this id, checks that the generated types
+    /// read exactly those points back out of it, and returns the size tracked for the chunk and
+    /// its encoded size.
+    fn tracked_and_encoded<P: ColumnPoint + Clone>(id: SchemaId, points: Vec<P>) -> (usize, usize) {
+        let expected = generated_chunk(id, points.clone());
+        let (tracked, encoded) = pack_one(id, points);
+        assert_eq!(WriteChunk::decode(encoded.clone()).unwrap(), expected);
+        (tracked, encoded.len())
+    }
+
+    fn double_column(points: usize) -> Vec<DoublePoint> {
+        (0..points)
+            .map(|i| DoublePoint {
+                timestamp: at(i),
+                value: i as f64,
+            })
+            .collect()
     }
 
     #[test]
     fn tracks_the_encoded_size_exactly() {
         // Column lengths and schema ids on both sides of the points where a length prefix or
-        // the id grows by a byte.
+        // the id grows by a byte. A packed run of doubles takes a second length byte at 16
+        // values and a third at 2048, and the lengths around it grow at other counts.
+        let lengths = [
+            1, 2, 6, 7, 13, 14, 15, 16, 17, 63, 64, 910, 911, 1820, 1821, 2047, 2048, 2049, 50_000,
+        ];
         for id in [1, 127, 128, 16_383, 16_384, u32::MAX] {
-            for points in [1, 2, 6, 7, 13, 14, 15, 63, 64, 910, 911, 1820, 1821, 50_000] {
-                let doubles: Vec<_> = (0..points)
-                    .map(|i| DoublePoint {
+            for points in lengths {
+                let (tracked, encoded) = tracked_and_encoded(id, double_column(points));
+                assert_eq!(tracked, encoded, "{points} doubles with schema id {id}");
+            }
+        }
+        // Every length up to where the second length byte has long set in everywhere.
+        for points in 1..=400 {
+            let (tracked, encoded) = tracked_and_encoded(1, double_column(points));
+            assert_eq!(tracked, encoded, "{points} doubles");
+        }
+
+        // A packed run of varints takes another length byte at 128 and at 16,384 bytes, which
+        // is a different number of values for every width of value.
+        let widths = [
+            (1, 1i64),
+            (2, 300),
+            (3, 70_000),
+            (5, 1 << 30),
+            (9, 1 << 62),
+            (10, -1),
+        ];
+        for (width, value) in widths {
+            assert_eq!(encoded_len_varint(value as u64), width);
+            let lengths = [128usize, 16_384]
+                .into_iter()
+                .map(|run_bytes| run_bytes.div_ceil(width))
+                .flat_map(|reaching| [reaching - 1, reaching, reaching + 1])
+                .chain([MAX_VALUES_PER_COLUMN]);
+            for points in lengths {
+                let ints: Vec<_> = (0..points)
+                    .map(|i| IntegerPoint {
                         timestamp: at(i),
-                        value: i as f64,
+                        value,
                     })
                     .collect();
-                let (tracked, encoded) = tracked_and_encoded(id, doubles);
-                assert_eq!(tracked, encoded, "{points} doubles with schema id {id}");
+                let (tracked, encoded) = tracked_and_encoded(1, ints);
+                assert_eq!(tracked, encoded, "{points} ints of {width} bytes");
+
+                let uints: Vec<_> = (0..points)
+                    .map(|i| Uint64Point {
+                        timestamp: at(i),
+                        value: value as u64,
+                    })
+                    .collect();
+                let (tracked, encoded) = tracked_and_encoded(1, uints);
+                assert_eq!(tracked, encoded, "{points} uints of {width} bytes");
             }
         }
 
@@ -1704,21 +1978,410 @@ mod tests {
         }
     }
 
+    /// Builds one chunk from `points` twice: as the builder writes it, and as the generated
+    /// `WriteChunk::encode` writes the same message. Checks that both decode to one message.
+    fn built_and_generated<P: ColumnPoint + Clone>(points: Vec<P>) -> (Bytes, Vec<u8>) {
+        let generated = generated_chunk(7, points.clone()).encode_to_vec();
+        let (_, built) = pack_one(7, points);
+        assert_eq!(
+            WriteChunk::decode(built.clone()).unwrap(),
+            WriteChunk::decode(generated.as_slice()).unwrap()
+        );
+        (built, generated)
+    }
+
     #[test]
-    fn reserves_enough_for_the_wrapping_of_any_column() {
-        for id in [1, u32::MAX] {
-            for arm in 1..=7 {
-                for bytes in [0, 1, 127, 128, 1 << 14, 1 << 21, 1 << 28] {
-                    let overhead = channel_data_len(id, arm, bytes, bytes) - 2 * bytes;
-                    assert!(overhead <= MAX_CHANNEL_DATA_OVERHEAD, "{overhead}");
-                }
+    fn packed_columns_decode_to_what_the_generated_encoding_decodes_to() {
+        let points = MAX_VALUES_PER_COLUMN;
+        // A full scalar column loses a key per value, and gains one key and a three-byte length
+        // for the run.
+        let saved = points - 4;
+
+        let (built, generated) = built_and_generated(double_column(points));
+        assert_eq!(generated.len() - built.len(), saved);
+        // The sizes the module's documentation quotes: 21.7 bytes a point, from 22.7.
+        assert_eq!((built.len(), generated.len()), (1_086_230, 1_136_226));
+
+        let counter: Vec<_> = (0..points)
+            .map(|i| IntegerPoint {
+                timestamp: at(i),
+                value: i as i64,
+            })
+            .collect();
+        let (built, generated) = built_and_generated(counter);
+        // 16.4 bytes a point, from 17.4.
+        assert_eq!((built.len(), generated.len()), (819_718, 869_714));
+
+        let ints: Vec<_> = (0..points)
+            .map(|i| IntegerPoint {
+                timestamp: at(i),
+                value: (i as i64 - 25_000) << (i % 40),
+            })
+            .collect();
+        let (built, generated) = built_and_generated(ints);
+        assert_eq!(generated.len() - built.len(), saved);
+
+        let uints: Vec<_> = (0..points)
+            .map(|i| Uint64Point {
+                timestamp: at(i),
+                value: (i as u64) << (i % 48),
+            })
+            .collect();
+        let (built, generated) = built_and_generated(uints);
+        assert_eq!(generated.len() - built.len(), saved);
+
+        // The same inside every array: 999 keys less, and a key and a two-byte length more.
+        let arrays = 1000;
+        let double_arrays: Vec<_> = (0..arrays)
+            .map(|i| DoubleArrayPoint {
+                timestamp: at(i),
+                value: (0..MAX_ARRAY_ELEMENTS).map(|e| (i * e) as f64).collect(),
+            })
+            .collect();
+        let (built, generated) = built_and_generated(double_arrays);
+        assert_eq!(
+            generated.len() - built.len(),
+            arrays * (MAX_ARRAY_ELEMENTS - 3)
+        );
+        // 8012 bytes a point, from 9008.
+        assert_eq!((built.len(), generated.len()), (8_011_752, 9_007_752));
+
+        // A run of one value is a byte longer than the value with its own key, and a run of two
+        // is the same size. Packing pays from the third value on.
+        let (built, generated) = built_and_generated(double_column(1));
+        assert_eq!(built.len(), generated.len() + 1);
+        let (built, generated) = built_and_generated(double_column(2));
+        assert_eq!(built.len(), generated.len());
+        let (built, generated) = built_and_generated(double_column(3));
+        assert_eq!(built.len(), generated.len() - 1);
+        // An empty array is an empty message either way.
+        let empty_arrays: Vec<_> = (0..3)
+            .map(|i| DoubleArrayPoint {
+                timestamp: at(i),
+                value: Vec::new(),
+            })
+            .collect();
+        let (built, generated) = built_and_generated(empty_arrays);
+        assert_eq!(built, generated);
+
+        // The other columns are written byte for byte as the generated code writes them.
+        let strings: Vec<_> = (0..500)
+            .map(|i| StringPoint {
+                timestamp: at(i),
+                value: "héllo ".repeat(i % 60),
+            })
+            .collect();
+        let (built, generated) = built_and_generated(strings);
+        assert_eq!(built, generated);
+
+        let structs: Vec<_> = (0..500)
+            .map(|i| StructPoint {
+                timestamp: at(i),
+                json_string: format!(r#"{{"k":"{}"}}"#, "v".repeat(i)),
+            })
+            .collect();
+        let (built, generated) = built_and_generated(structs);
+        assert_eq!(built, generated);
+
+        let string_arrays: Vec<_> = (0..200)
+            .map(|i| StringArrayPoint {
+                timestamp: at(i),
+                value: vec![format!("element {i}"); i % 30],
+            })
+            .collect();
+        let (built, generated) = built_and_generated(string_arrays);
+        assert_eq!(built, generated);
+    }
+
+    /// The only column of the only chunk, as the generated types decode it.
+    fn only_column(output: &BuildOutput) -> (Vec<Timestamp>, values::Values) {
+        assert!(output.rejected.is_empty());
+        assert_eq!(output.chunks.len(), 1);
+        let mut sent = decode(&output.chunks[0]);
+        assert_eq!(sent.len(), 1);
+        let sent = sent.remove(0);
+        (sent.timestamps, sent.values)
+    }
+
+    #[test]
+    fn scalar_values_come_out_of_a_packed_column_bit_for_bit() {
+        let stamps = |count: usize| (0..count).map(|i| at(i).unwrap()).collect::<Vec<_>>();
+
+        // NaN is not equal to itself, so the doubles are compared by their bits. A NaN's sign
+        // and payload are kept too.
+        let doubles = [
+            0.0,
+            -0.0,
+            1.5,
+            -2.5,
+            f64::MIN_POSITIVE,
+            f64::from_bits(1),
+            f64::MAX,
+            f64::MIN,
+            f64::EPSILON,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+            -f64::NAN,
+            f64::from_bits(0x7ff8_dead_beef_0001),
+        ];
+        let bits = |values: &[f64]| {
+            values
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>()
+        };
+        let input = double_points(doubles.iter().enumerate().map(|(i, value)| (at(i), *value)));
+        let output = builder(1, MIB).build(HashMap::from([(name(0), input)]));
+        let (timestamps, values) = only_column(&output);
+        let values::Values::Doubles(column) = values else {
+            panic!("expected doubles, got {values:?}");
+        };
+        assert_eq!(timestamps, stamps(doubles.len()));
+        assert_eq!(bits(&column.values), bits(&doubles));
+
+        // Every width a varint takes, at both ends of the width, in both signs.
+        let int_values: Vec<i64> = (0..64)
+            .flat_map(|shift| {
+                let power = 1i64 << shift;
+                [power, power.wrapping_sub(1), power.wrapping_neg()]
+            })
+            .chain([0, -1, i64::MIN, i64::MAX])
+            .collect();
+        let input = ints(
+            int_values
+                .iter()
+                .enumerate()
+                .map(|(i, value)| (at(i), *value)),
+        );
+        let output = builder(1, MIB).build(HashMap::from([(name(0), input)]));
+        assert_eq!(
+            only_column(&output),
+            (
+                stamps(int_values.len()),
+                values::Values::Ints(Ints { values: int_values })
+            )
+        );
+
+        let uint_values: Vec<u64> = (0..64)
+            .flat_map(|shift| {
+                let power = 1u64 << shift;
+                [power, power - 1]
+            })
+            .chain([u64::MAX])
+            .collect();
+        let input = uints(
+            uint_values
+                .iter()
+                .enumerate()
+                .map(|(i, value)| (at(i), *value)),
+        );
+        let output = builder(1, MIB).build(HashMap::from([(name(0), input)]));
+        assert_eq!(
+            only_column(&output),
+            (
+                stamps(uint_values.len()),
+                values::Values::Uint64s(Uint64s {
+                    values: uint_values
+                })
+            )
+        );
+
+        // Arrays on both sides of the lengths where an array's own length prefix grows, the
+        // empty array among them.
+        let lengths = [0, 1, 2, 15, 16, 17, 127, 128, MAX_ARRAY_ELEMENTS];
+        let arrays: Vec<Vec<f64>> = lengths
+            .iter()
+            .map(|length| (0..*length).map(|e| e as f64 - 0.5).collect())
+            .collect();
+        let input = double_arrays(
+            arrays
+                .iter()
+                .enumerate()
+                .map(|(i, array)| (at(i), array.clone())),
+        );
+        let output = builder(1, MIB).build(HashMap::from([(name(0), input)]));
+        assert_eq!(
+            only_column(&output),
+            (
+                stamps(arrays.len()),
+                values::Values::DoubleArrays(DoubleArrays {
+                    arrays: arrays
+                        .into_iter()
+                        .map(|values| DoubleArray { values })
+                        .collect()
+                })
+            )
+        );
+    }
+
+    #[test]
+    fn a_growing_length_prefix_never_takes_a_chunk_over_the_target() {
+        // One channel of doubles, so every chunk is one packed column. As the target moves, the
+        // column that just fits moves across the sizes where the run's length, or one of the
+        // lengths around it, takes another byte: 16 values at about 400 bytes, 2048 at about
+        // 44 KB.
+        let check = |target: usize, points: usize| {
+            let output = builder(1, target).build(HashMap::from([(name(0), doubles(0..points))]));
+            assert!(output.rejected.is_empty());
+            // No chunk of more than one point is over the target.
+            assert_eq!(check_chunks(&output, target), points, "target {target}");
+            // And all but the last are full: the next point, of 22 bytes at most, did not fit.
+            let full = target.saturating_sub(MAX_CHANNEL_DATA_OVERHEAD + 22);
+            for chunk in &output.chunks[..output.chunks.len() - 1] {
+                assert!(chunk.encoded.len() > full, "target {target}");
+            }
+            assert_eq!(
+                sent_doubles(&sent_by_channel(&output)["channel.0"]),
+                expected_doubles(0..points),
+                "target {target}"
+            );
+        };
+        for target in 1..700 {
+            check(target, 100);
+        }
+        for target in (43_000..47_000).step_by(7) {
+            check(target, 4500);
+        }
+    }
+
+    #[test]
+    fn refuses_the_points_of_a_schema_the_server_refused() {
+        let builder = builder(2, MIB);
+        let refused = ChannelDescriptor::with_tags("refused", [("site", "a")]);
+        let int_points = || ints((0..4).map(|i| (at(i), i as i64)));
+        let input = || {
+            HashMap::from([
+                (refused.clone(), doubles(0..5)),
+                (name(1), doubles(10..13)),
+                (name(2), int_points()),
+            ])
+        };
+
+        // Until the server has answered, the channel is built like any other.
+        let first = builder.build(input());
+        assert!(first.rejected.is_empty());
+        assert_eq!(check_chunks(&first, MIB), 12);
+        assert_eq!(
+            sent_doubles(&sent_by_channel(&first)["refused"]),
+            expected_doubles(0..5)
+        );
+
+        // Between two flushes, the session hears that the schema is refused for good.
+        let entry = builder
+            .registry
+            .get_or_register(&refused, ChannelType::Double)
+            .unwrap();
+        let reason = "FAILED_PRECONDITION: the channel exists as a string";
+        entry.refuse(reason);
+        entry.refuse("a later reason");
+        let error = WriteStreamError::DeclarationRejected(reason.to_string());
+
+        // The next flush refuses that channel's points, all of them and once.
+        let second = builder.build(input());
+        assert_eq!(second.rejected.len(), 1);
+        assert_eq!(second.rejected[0].descriptor, refused);
+        assert_eq!(
+            rejections(&second),
+            [("refused".to_string(), 5, error.clone())]
+        );
+        // The other channels are built as usual, and the refused schema is in no chunk.
+        let built = check_chunks(&second, MIB);
+        assert_eq!(built, 7);
+        assert_eq!(built + rejected_points(&second), 12);
+        let sent = sent_by_channel(&second);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent_doubles(&sent["channel.1"]), expected_doubles(10..13));
+        assert_eq!(
+            sent["channel.2"][0].values,
+            values::Values::Ints(Ints {
+                values: vec![0, 1, 2, 3]
+            })
+        );
+        for chunk in &second.chunks {
+            for channel in &chunk.channels {
+                assert_ne!(channel.schema.id, entry.id);
             }
         }
-        // Reached once a column needs a five-byte length prefix, at 256 MiB.
-        assert_eq!(
-            channel_data_len(u32::MAX, 7, 1 << 28, 1 << 28) - (2 << 28),
-            MAX_CHANNEL_DATA_OVERHEAD
-        );
+
+        // It stays refused, alone in a flush too.
+        let third = builder.build(HashMap::from([(refused.clone(), doubles(0..2))]));
+        assert!(third.chunks.is_empty());
+        assert_eq!(rejections(&third), [("refused".to_string(), 2, error)]);
+
+        // The refusal is the schema's. The same channel as another type is another schema.
+        let as_ints = builder.build(HashMap::from([(refused, int_points())]));
+        assert!(as_ints.rejected.is_empty());
+        assert_eq!(check_chunks(&as_ints, MIB), 4);
+    }
+
+    #[test]
+    fn a_refusal_from_another_thread_is_seen_by_the_next_build() {
+        let builder = builder(1, MIB);
+        let entry = builder
+            .registry
+            .get_or_register(&name(0), ChannelType::Double)
+            .unwrap();
+        let build = || {
+            let output = builder.build(HashMap::from([
+                (name(0), doubles(0..10)),
+                (name(1), doubles(0..10)),
+            ]));
+            let built = check_chunks(&output, MIB);
+            let rejected = rejected_points(&output);
+            assert_eq!(built + rejected, 20);
+            // A build takes the channel whole or refuses it whole.
+            assert!(rejected == 0 || rejected == 10, "{rejected}");
+            rejected == 10
+        };
+
+        thread::scope(|scope| {
+            let session = scope.spawn(|| entry.refuse("refused while building"));
+            // Builds race with the refusal. Once one has refused the channel, none builds it.
+            let mut refused = false;
+            for _ in 0..200 {
+                let now = build();
+                assert!(now || !refused);
+                refused = now;
+            }
+            session.join().unwrap();
+        });
+        assert!(build());
+    }
+
+    /// What is wrapped around `bytes` of timestamps and `bytes` of values in a column of `P`.
+    fn wrapping<P: ColumnPoint>(id: SchemaId, bytes: usize) -> usize {
+        ChannelDataLens::new(id, P::VALUES_ARM, bytes, P::column_len(bytes)).entry() - 2 * bytes
+    }
+
+    #[test]
+    fn reserves_enough_for_the_wrapping_of_any_column() {
+        fn check<P: ColumnPoint>() -> usize {
+            let mut most = 0;
+            for id in [1, u32::MAX] {
+                for bytes in [0, 1, 127, 128, 1 << 14, 1 << 21, 1 << 28] {
+                    let overhead = wrapping::<P>(id, bytes);
+                    assert!(overhead <= MAX_CHANNEL_DATA_OVERHEAD, "{overhead}");
+                    most = most.max(overhead);
+                }
+            }
+            most
+        }
+        // Reached once a column needs a five-byte length prefix, at 256 MiB. A packed column
+        // has one more key and length than the others: those of the run.
+        let packed = MAX_CHANNEL_DATA_OVERHEAD;
+        let unpacked = MAX_CHANNEL_DATA_OVERHEAD - 6;
+        assert_eq!(check::<DoublePoint>(), packed);
+        assert_eq!(check::<IntegerPoint>(), packed);
+        assert_eq!(check::<Uint64Point>(), packed);
+        assert_eq!(check::<StringPoint>(), unpacked);
+        assert_eq!(check::<StructPoint>(), unpacked);
+        assert_eq!(check::<DoubleArrayPoint>(), unpacked);
+        assert_eq!(check::<StringArrayPoint>(), unpacked);
+
+        // The smallest it gets, for one small point: a byte for each key, length and the id.
+        assert_eq!(wrapping::<DoublePoint>(1, 8), 8 + 7 + 1);
+        assert_eq!(wrapping::<StringPoint>(1, 8), 7 + 6 + 1);
     }
 
     #[test]
