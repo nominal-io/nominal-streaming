@@ -13,7 +13,7 @@ use crate::write_stream::chunk::ChunkBuilder;
 use crate::write_stream::chunk::RejectedPoints;
 use crate::write_stream::session::run_session;
 use crate::write_stream::Accounting;
-use crate::write_stream::BuiltChunk;
+use crate::write_stream::QueuedChunk;
 use crate::write_stream::StreamConnector;
 use crate::write_stream::WriteStreamError;
 use crate::write_stream::WriteStreamMetricsSnapshot;
@@ -34,7 +34,7 @@ const SESSION_QUEUE_CHUNKS: usize = 4;
 pub(crate) struct WriteStreamPool {
     builder: ChunkBuilder,
     /// The input of session `i`, at index `i`.
-    sessions: Vec<mpsc::Sender<BuiltChunk>>,
+    sessions: Vec<mpsc::Sender<QueuedChunk>>,
     accounting: Arc<Accounting>,
 }
 
@@ -89,7 +89,11 @@ impl WriteStreamPool {
 }
 
 /// Reports the points the builder refused and queues each chunk for its session, in order.
-fn route(sessions: &[mpsc::Sender<BuiltChunk>], accounting: &Accounting, output: BuildOutput) {
+fn route(
+    sessions: &[mpsc::Sender<QueuedChunk>],
+    accounting: &Arc<Accounting>,
+    output: BuildOutput,
+) {
     let BuildOutput { chunks, rejected } = output;
 
     // Refused points hold no budget, so they are resolved before anything below can block.
@@ -113,7 +117,9 @@ fn route(sessions: &[mpsc::Sender<BuiltChunk>], accounting: &Accounting, output:
         // The send fails only when the session's task is gone: its runtime shut down, or it
         // panicked. Nothing will ever take the chunk, so it is resolved here: dropping the
         // stream waits for every point to be resolved.
-        if let Err(mpsc::error::SendError(chunk)) = session.blocking_send(chunk) {
+        let queued = QueuedChunk::new(chunk, Arc::clone(accounting));
+        if let Err(mpsc::error::SendError(queued)) = session.blocking_send(queued) {
+            let chunk = queued.into_chunk();
             let error = WriteStreamError::StreamEnded(format!(
                 "stream {} is no longer running",
                 chunk.stream_index
@@ -172,6 +178,7 @@ mod tests {
     use super::*;
     use crate::listener::NominalStreamListener;
     use crate::listener::WriteStreamEvent;
+    use crate::write_stream::BuiltChunk;
     use crate::write_stream::ChunkChannel;
     use crate::write_stream::SchemaEntry;
     use crate::write_stream::SchemaKey;
@@ -255,9 +262,9 @@ mod tests {
         chunk.channels[0].schema.key.descriptor.name.clone()
     }
 
-    fn drain(session: &mut mpsc::Receiver<BuiltChunk>) -> Vec<String> {
+    fn drain(session: &mut mpsc::Receiver<QueuedChunk>) -> Vec<String> {
         std::iter::from_fn(|| session.try_recv().ok())
-            .map(|chunk| chunk_name(&chunk))
+            .map(|queued| chunk_name(&queued.into_chunk()))
             .collect()
     }
 
@@ -355,7 +362,7 @@ mod tests {
         });
 
         // The first chunk is queued; the second does not fit beside it.
-        let received = rx.blocking_recv().expect("the first chunk");
+        let received = rx.blocking_recv().expect("the first chunk").into_chunk();
         assert_eq!(chunk_name(&received), "first");
         thread::sleep(Duration::from_millis(50));
         assert!(!routed.load(Ordering::Acquire));
@@ -402,7 +409,7 @@ mod tests {
         thread::sleep(Duration::from_millis(50));
         assert!(!routed.load(Ordering::Acquire));
 
-        assert_eq!(chunk_name(&rx.blocking_recv().unwrap()), "a");
+        assert_eq!(chunk_name(&rx.blocking_recv().unwrap().into_chunk()), "a");
         router.join().unwrap();
         assert_eq!(drain(&mut rx), ["b", "c"]);
     }

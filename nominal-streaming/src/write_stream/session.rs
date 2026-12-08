@@ -7,16 +7,17 @@
 //!
 //! # Resolving chunks
 //!
-//! Every chunk the task receives is wrapped in an [`Unresolved`] at once and kept in one queue,
-//! `pending`, in the order received. A chunk leaves that queue through exactly one of
+//! A chunk arrives as a [`QueuedChunk`], which reports itself as dropped if nobody takes it. The
+//! task takes it out and wraps it in an [`Unresolved`] in the same breath, and keeps it in one
+//! queue, `pending`, in the order received. A chunk leaves that queue through exactly one of
 //! [`Unresolved::accepted`] and [`Unresolved::dropped`], which consume it. Dropping an
 //! [`Unresolved`] any other way resolves it as dropped. So a chunk can be neither resolved
 //! twice nor forgotten.
 //!
 //! That also covers a session that stops early, because its task is aborted, its runtime shuts
 //! down or it panics: the chunks it holds resolve themselves as they are dropped, and
-//! [`Session`]'s own `Drop` resolves the ones still waiting in its input channel. Dropping the
-//! stream waits for every point to be resolved, so without this it would wait forever.
+//! [`Session`]'s own `Drop` closes the input and empties it. Dropping the stream waits for every
+//! point to be resolved, so without this it would wait forever.
 //!
 //! # One call
 //!
@@ -41,17 +42,35 @@
 //! it is dropped instead of replayed, because the server would end every later call the same
 //! way.
 //!
+//! The new call is opened at once if the server accepted a chunk on the old one, and the old
+//! one did not end on a message or on the token. In every other case it waits for the backoff,
+//! which doubles until the server accepts a chunk again. Declarations do not count: every call
+//! starts with one, so a server that takes the declaration and then fails the chunk, every
+//! time, would be called in a tight loop.
+//!
+//! # A refused token
+//!
+//! `UNAUTHENTICATED` and `PERMISSION_DENIED` say something about the call, not about a message,
+//! also when they arrive in a `Rejected`: the server authorizes every write with the token the
+//! call was opened with, so every later message would be refused the same way. The call is
+//! given up, nothing is dropped, and everything is replayed on the next one.
+//!
 //! # Rejected declarations
 //!
 //! The server applies a declaration whole or not at all. When it rejects a declaration of
 //! several schemas, those schemas are declared again one per message, so that only the chunks
 //! using the schema that is actually refused are dropped. A schema refused on its own takes
-//! with it every chunk held at that moment that uses it. A later chunk gets a fresh attempt.
+//! with it every chunk held at that moment that uses it.
+//!
+//! What happens next depends on why it was refused ([`is_transient`]). After a failure that may
+//! pass, a later chunk gets a fresh attempt. Anything else is the server's verdict on the
+//! schema, and it is recorded with [`SchemaEntry::refuse`]: the schema is never declared again,
+//! chunks that still arrive with it are dropped on arrival, and the chunk builder stops packing
+//! its points next to those of healthy channels.
 
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::future;
-use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -63,7 +82,6 @@ use nominal_api::tonic::nominal::channel_writer::v2::DeclareSchemas;
 use nominal_api::tonic::nominal::channel_writer::v2::WriteStreamResponse;
 use prost::Message;
 use tokio::sync::mpsc;
-use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::time::Instant;
 use tonic::Code;
@@ -76,6 +94,7 @@ use crate::write_stream::Accounting;
 use crate::write_stream::BuiltChunk;
 use crate::write_stream::OutboundBody;
 use crate::write_stream::OutboundMessage;
+use crate::write_stream::QueuedChunk;
 use crate::write_stream::ResponseStream;
 use crate::write_stream::SchemaEntry;
 use crate::write_stream::SchemaId;
@@ -91,10 +110,6 @@ use crate::write_stream::MAX_SCHEMAS_PER_DECLARE;
 /// deadline, when the transport is about to write it and not while it waits behind others.
 const OUTBOUND_QUEUE_MESSAGES: usize = 1;
 
-/// How often a session that is being torn down looks again for a chunk that a sender was in
-/// the middle of handing over. Each look is one `yield_now`, so this is a few milliseconds.
-const MAX_WAITS_FOR_A_SEND_IN_PROGRESS: usize = 10_000;
-
 /// Runs stream `stream_index` of a pool.
 ///
 /// It receives chunks pinned to this stream, declares their schemas, sends them within the
@@ -103,20 +118,18 @@ const MAX_WAITS_FOR_A_SEND_IN_PROGRESS: usize = 10_000;
 ///
 /// The future completes once `chunks` is closed and every chunk it received is resolved. If it
 /// is dropped before that (its task is aborted, its runtime shuts down, or it panics), every
-/// chunk it holds and every chunk still in `chunks` is resolved as dropped, so nothing waits
+/// chunk it holds is resolved as dropped and `chunks` is closed and emptied, so nothing waits
 /// for them forever.
-///
-/// This is a plain function returning a future, not an `async fn`, so that the session owns
-/// `chunks` from this call on. An `async fn` only runs on its first poll: a task dropped before
-/// then would take the chunks queued for it along, unresolved.
-pub(crate) fn run_session(
+pub(crate) async fn run_session(
     stream_index: usize,
     opts: WriteStreamOpts,
     connector: Arc<dyn StreamConnector>,
     accounting: Arc<Accounting>,
-    chunks: mpsc::Receiver<BuiltChunk>,
-) -> impl Future<Output = ()> + Send {
-    Session::new(stream_index, &opts, connector, accounting, chunks).run()
+    chunks: mpsc::Receiver<QueuedChunk>,
+) {
+    Session::new(stream_index, &opts, connector, accounting, chunks)
+        .run()
+        .await;
 }
 
 /// Why a chunk is dropped when its session goes away before the server answered it.
@@ -156,6 +169,14 @@ impl Unresolved {
 
     fn uses(&self, schema: SchemaId) -> bool {
         self.chunk.channels.iter().any(|c| c.schema.id == schema)
+    }
+
+    /// Why the chunk can never be sent, if the server has refused one of its schemas for good.
+    fn refusal(&self) -> Option<&str> {
+        self.chunk
+            .channels
+            .iter()
+            .find_map(|channel| channel.schema.refusal())
     }
 
     /// The server accepted the chunk, `latency` after it was last sent.
@@ -226,6 +247,10 @@ impl InFlightQueue {
     fn len(&self) -> usize {
         self.messages.len()
     }
+
+    fn is_empty(&self) -> bool {
+        self.messages.is_empty()
+    }
 }
 
 impl Drop for InFlightQueue {
@@ -236,10 +261,12 @@ impl Drop for InFlightQueue {
     }
 }
 
-/// One `WriteStream` call and what is known about it. Dropping it cancels the call.
+/// One `WriteStream` call and what is known about it.
+///
+/// Dropping it cancels the call: the transport resets the stream once the response stream is
+/// gone, whether or not the request sender went first. There is no half-close. Whatever is
+/// unanswered at that point is replayed on the next call, so nothing is lost by it.
 struct Call {
-    // Declared before `responses` so that it is dropped first: the call is half-closed before
-    // it is cancelled.
     requests: mpsc::Sender<OutboundMessage>,
     responses: ResponseStream,
     next_sequence_number: u64,
@@ -253,13 +280,14 @@ struct Call {
     /// Whether the server has answered anything. A call that never did has failed, however it
     /// ended.
     got_response: bool,
-    /// Whether an answer on this call resolved a chunk. Until one does, the call has not shown
+    /// Whether the server accepted a chunk on this call. Until it does, the call has not shown
     /// that it can move data, and a reconnect after it waits for the backoff.
-    resolved_chunk: bool,
+    accepted_chunk: bool,
     last_response_at: Option<Instant>,
-    /// When the transport was found to have stopped taking requests. The call is over, and its
-    /// status is on its way through `responses`.
-    send_closed_at: Option<Instant>,
+    /// Whether the transport was found to have stopped taking requests. The call is over. If
+    /// messages are unanswered, the status that says what to do with them is on its way
+    /// through `responses`.
+    requests_closed: bool,
 }
 
 /// What to send next on the current call.
@@ -271,17 +299,19 @@ enum Planned {
 
 enum Answer {
     Accepted,
-    /// With the server's status as text.
-    Rejected(String),
+    Rejected(Status),
 }
 
 /// Why a call is being given up.
 enum CallEnd {
-    /// The response stream ended: with a status, or cleanly with `None`.
+    /// The response stream ended: with a status, or cleanly with `None`. Also a `Rejected` whose
+    /// status is about the token, which ends the call as that status would have.
     Finished(Option<Status>),
     LivenessTimeout,
     /// The server answered something other than the oldest unanswered message.
     ProtocolViolation(String),
+    /// The transport takes no more requests, and nothing is unanswered.
+    RequestsClosed,
 }
 
 /// How a call ended, as far as recovery goes. See [`classify_end`].
@@ -312,22 +342,49 @@ fn classify_end(status: Option<&Status>) -> EndKind {
         Code::ResourceExhausted if says_message_too_large(status.message()) => EndKind::PoisonHead,
         Code::ResourceExhausted => EndKind::LifetimeExpired,
         Code::Unavailable => EndKind::Unavailable,
-        Code::Unauthenticated | Code::PermissionDenied => EndKind::Auth,
+        code if is_auth(code) => EndKind::Auth,
         _ => EndKind::Abnormal,
     }
 }
 
 /// Whether a `RESOURCE_EXHAUSTED` description says a message was over the size limit.
 ///
-/// The match is loose on purpose, since the text belongs to the server's gRPC runtime and not
-/// to the API. grpc-java says "gRPC message exceeds maximum size 52428800: 60000000"; grpc-go
-/// and the C core say "received message larger than max (60000000 vs. 52428800)".
+/// Only the gRPC runtimes' own wording counts. grpc-java, which the server runs on, says "gRPC
+/// message exceeds maximum size 52428800: 60000000", with "Compressed" or "Decompressed" in
+/// front when it finds out while reading the body. grpc-go says "received message larger than
+/// max (60000000 vs. 52428800)".
+///
+/// Anything looser costs data: the same code is used for lifetime expiry and for load shedding,
+/// whose texts are free to mention sizes, maximums and messages, and a call that ends that way
+/// with a healthy chunk at its head must replay it, not drop it. The price is an oversized
+/// message announced in other words: it is replayed, with the backoff between attempts, and
+/// its stream delivers nothing until the wording is added here.
 fn says_message_too_large(description: &str) -> bool {
     let description = description.to_ascii_lowercase();
-    description.contains("exceeds maximum")
-        || description.contains("too large")
-        || description.contains("larger than max")
-        || (description.contains("message") && description.contains("size"))
+    description.contains("message exceeds maximum size")
+        || description.contains("received message larger than max")
+}
+
+/// Whether a status says the server refused the token: it is unknown or expired, or it does
+/// not grant the write.
+fn is_auth(code: Code) -> bool {
+    matches!(code, Code::Unauthenticated | Code::PermissionDenied)
+}
+
+/// Whether a `Rejected` says the server could not do what it was asked just now, as opposed to
+/// refusing it for what it is. Asking again later may work for the first and never for the
+/// second.
+fn is_transient(code: Code) -> bool {
+    matches!(
+        code,
+        Code::Unavailable
+            | Code::Internal
+            | Code::Unknown
+            | Code::DeadlineExceeded
+            | Code::ResourceExhausted
+            | Code::Aborted
+            | Code::Cancelled
+    )
 }
 
 /// Whether the end of a call is ordinary enough to stay out of the listeners' way.
@@ -371,15 +428,16 @@ fn status_text(code: Code, message: &str) -> String {
     format!("{}: {message}", code_name(code))
 }
 
-fn rpc_status_text(status: Option<&RpcStatus>) -> String {
+/// The status of a `Rejected`. One that carries none says nothing about why, like `UNKNOWN`.
+fn rejection_status(status: Option<RpcStatus>) -> Status {
     match status {
-        Some(status) => status_text(Code::from(status.code), &status.message),
-        None => status_text(Code::Unknown, "the server gave no status"),
+        Some(status) => Status::new(Code::from(status.code), status.message),
+        None => Status::unknown("the server gave no status"),
     }
 }
 
 /// The delay before the next reconnect: doubling from `initial` up to `max`, and back to
-/// `initial` after a call that worked.
+/// `initial` once the server accepts a chunk.
 #[derive(Debug)]
 struct Backoff {
     initial: Duration,
@@ -416,7 +474,7 @@ struct Session {
     liveness_timeout: Duration,
     connector: Arc<dyn StreamConnector>,
     accounting: Arc<Accounting>,
-    chunks: mpsc::Receiver<BuiltChunk>,
+    chunks: mpsc::Receiver<QueuedChunk>,
     input_closed: bool,
     /// Every chunk received and not resolved, in the order received. The first `call.sent` of
     /// them are in flight on the current call.
@@ -428,6 +486,7 @@ struct Session {
     isolate: HashSet<SchemaId>,
     call: Option<Call>,
     calls_opened: u64,
+    /// Grows with every call that ends without the server having accepted a chunk on it.
     backoff: Backoff,
     /// The earliest the next call may be opened. `None` is at once.
     retry_at: Option<Instant>,
@@ -437,33 +496,19 @@ struct Session {
 ///
 /// On the way out of [`Session::run`] there is nothing left to do here: the input is closed
 /// and empty, and nothing is held. On every other way out (the future is dropped, or a panic
-/// unwinds through it) the chunks still queued for the session are resolved here. The chunks
-/// it holds resolve themselves when `pending` is dropped right after, each through
-/// [`Unresolved`]'s own `Drop`, and the call's [`InFlightQueue`] returns the in-flight gauge.
+/// unwinds through it) the input is closed and emptied here. The chunks the session holds
+/// resolve themselves when `pending` is dropped right after, each through [`Unresolved`]'s own
+/// `Drop`, and the call's [`InFlightQueue`] returns the in-flight gauge.
 impl Drop for Session {
     fn drop(&mut self) {
-        // From here on a sender gets its chunk back, and resolves it itself.
+        // From here on a sender gets its chunk back.
         self.chunks.close();
-        let mut waits = 0;
-        loop {
-            match self.chunks.try_recv() {
-                Ok(chunk) => self.accounting.chunk_dropped(&chunk, &task_stopped()),
-                Err(TryRecvError::Disconnected) => break,
-                // Closed, but a sender that found room before the close has yet to put its
-                // chunk in. It is a few instructions from doing so, on another thread.
-                Err(TryRecvError::Empty) if waits < MAX_WAITS_FOR_A_SEND_IN_PROGRESS => {
-                    waits += 1;
-                    std::thread::yield_now();
-                }
-                Err(TryRecvError::Empty) => {
-                    error!(
-                        stream = self.stream_index,
-                        "a chunk was still being handed to a write stream session that \
-                         stopped; it may never be resolved"
-                    );
-                    break;
-                }
-            }
+        // Each chunk still queued reports itself as it is dropped. A sender that found room
+        // before the close may yet put a chunk in, and whether `try_recv` says so differs
+        // between tokio versions, so the first error of any kind ends this. Such a chunk
+        // reports itself when the pool lets go of the queue.
+        while let Ok(queued) = self.chunks.try_recv() {
+            drop(queued);
         }
     }
 }
@@ -474,7 +519,7 @@ impl Session {
         opts: &WriteStreamOpts,
         connector: Arc<dyn StreamConnector>,
         accounting: Arc<Accounting>,
-        chunks: mpsc::Receiver<BuiltChunk>,
+        chunks: mpsc::Receiver<QueuedChunk>,
     ) -> Self {
         Self {
             stream_index,
@@ -497,6 +542,7 @@ impl Session {
 
     async fn run(mut self) {
         loop {
+            self.retire_spent_call();
             if self.input_closed && self.pending.is_empty() {
                 break;
             }
@@ -530,8 +576,8 @@ impl Session {
                         self.send(planned);
                     }
                 }
-                chunk = self.chunks.recv(), if take_chunk => match chunk {
-                    Some(chunk) => self.receive(chunk),
+                queued = self.chunks.recv(), if take_chunk => match queued {
+                    Some(queued) => self.receive(queued),
                     None => self.input_closed = true,
                 },
                 () = sleep_until(liveness_deadline) => self.end_call(CallEnd::LivenessTimeout),
@@ -539,17 +585,41 @@ impl Session {
                 () = sleep_until(reconnect_at) => {}
             }
         }
-        // Everything is answered. Dropping the call drops its request sender, which half-closes
-        // it, and then its response stream.
+        // Everything is answered, so the call has nothing left to say. Dropping it resets it.
         self.call = None;
         debug!(stream = self.stream_index, "write stream session finished");
     }
 
-    fn receive(&mut self, chunk: BuiltChunk) {
+    /// Takes a chunk from the input. From here on this session owes its resolution.
+    fn receive(&mut self, queued: QueuedChunk) {
         let id = self.next_chunk_id;
         self.next_chunk_id += 1;
-        self.pending
-            .push_back(Unresolved::new(id, chunk, Arc::clone(&self.accounting)));
+        let entry = Unresolved::new(id, queued.into_chunk(), Arc::clone(&self.accounting));
+        // The builder stops packing a refused schema's points once it sees the refusal, but
+        // chunks built before that are still on their way here.
+        if let Some(reason) = entry.refusal() {
+            let error = WriteStreamError::DeclarationRejected(reason.to_string());
+            entry.dropped(&error);
+            return;
+        }
+        self.pending.push_back(entry);
+    }
+
+    /// Gives up a call that can do nothing more: its transport takes no more requests, and no
+    /// message is unanswered.
+    ///
+    /// The response stream of such a call may never end, so waiting for its status could take
+    /// until the liveness timeout and would then report a failure that never happened. With
+    /// messages unanswered it is different: the status says whether the head is to be dropped
+    /// or replayed, so the call is kept until that arrives or the liveness deadline passes.
+    fn retire_spent_call(&mut self) {
+        let spent = self
+            .call
+            .as_ref()
+            .is_some_and(|call| call.requests_closed && call.in_flight.is_empty());
+        if spent {
+            self.end_call(CallEnd::RequestsClosed);
+        }
     }
 
     /// Opens a call if there is something to send, none is open, and the backoff has passed.
@@ -589,9 +659,9 @@ impl Session {
             },
             sent: 0,
             got_response: false,
-            resolved_chunk: false,
+            accepted_chunk: false,
             last_response_at: None,
-            send_closed_at: None,
+            requests_closed: false,
         });
     }
 
@@ -608,25 +678,20 @@ impl Session {
     /// There is one deadline per call, not one per message: the oldest unanswered message has
     /// until the liveness timeout after it was sent or after the last answer, whichever is
     /// later. An answer shows the server is working through the queue, so it restarts the clock
-    /// for the message behind it.
+    /// for the message behind it. A call with nothing unanswered has no deadline.
     fn liveness_deadline(&self) -> Option<Instant> {
         let call = self.call.as_ref()?;
-        let waiting_since = match call.in_flight.front() {
-            Some(head) => call
-                .last_response_at
-                .map_or(head.sent_at, |at| at.max(head.sent_at)),
-            // Nothing is in flight, and the transport takes no more requests. The response
-            // stream should end at once. If it does not, chunks that still wait to be sent
-            // must not wait forever.
-            None => call.send_closed_at.filter(|_| !self.pending.is_empty())?,
-        };
+        let head = call.in_flight.front()?;
+        let waiting_since = call
+            .last_response_at
+            .map_or(head.sent_at, |at| at.max(head.sent_at));
         waiting_since.checked_add(self.liveness_timeout)
     }
 
     /// Chooses the next message for the current call, if one can be sent now.
     fn plan(&self) -> Option<Planned> {
         let call = self.call.as_ref()?;
-        if call.send_closed_at.is_some() || call.in_flight.len() >= self.window {
+        if call.requests_closed || call.in_flight.len() >= self.window {
             return None;
         }
         // Chunks go out in the order received. Only the first unsent one is a candidate: a
@@ -710,7 +775,7 @@ impl Session {
             // ever not hold, nothing has been recorded and the next pass plans again.
             Err(TrySendError::Full(_)) => return,
             Err(TrySendError::Closed(_)) => {
-                call.send_closed_at.get_or_insert(now);
+                call.requests_closed = true;
                 return;
             }
         }
@@ -742,12 +807,13 @@ impl Session {
         });
     }
 
-    /// The transport has dropped its end of the request queue, so the call is over. Its status
-    /// arrives through the response stream, and with it the reason, so the call is not given up
-    /// here: an `INVALID_ARGUMENT` must still be seen, or its message would be replayed.
+    /// The transport has dropped its end of the request queue, so the call is over. With
+    /// messages unanswered its status is still to come through the response stream, and with
+    /// it the reason, so the call is not given up here: an `INVALID_ARGUMENT` must still be
+    /// seen, or its message would be replayed. See [`Self::retire_spent_call`] for the rest.
     fn on_requests_closed(&mut self) {
         if let Some(call) = self.call.as_mut() {
-            call.send_closed_at.get_or_insert_with(Instant::now);
+            call.requests_closed = true;
         }
     }
 
@@ -768,7 +834,7 @@ impl Session {
                 }
                 Some(Response::Rejected(rejected)) => self.on_answer(
                     rejected.sequence_number,
-                    Answer::Rejected(rpc_status_text(rejected.status.as_ref())),
+                    Answer::Rejected(rejection_status(rejected.status)),
                 ),
                 // A kind of response this client does not know. If it was the answer to a
                 // message, the liveness deadline recovers it.
@@ -801,11 +867,21 @@ impl Session {
             }));
             return;
         }
+        call.got_response = true;
+        if let Answer::Rejected(status) = &answer {
+            if is_auth(status.code()) {
+                // The server refuses the token, not this message, and it will refuse every
+                // message behind it the same way. Taking each of those as a verdict on its
+                // chunk would throw data away as fast as it is pushed. So the message stays
+                // where it is, and the call ends as if this status had ended it.
+                self.end_call(CallEnd::Finished(Some(status.clone())));
+                return;
+            }
+        }
         let Some(head) = call.in_flight.pop() else {
             return;
         };
         let now = Instant::now();
-        call.got_response = true;
         call.last_response_at = Some(now);
 
         match head.kind {
@@ -830,10 +906,15 @@ impl Session {
                     }
                 };
                 call.sent -= 1;
-                call.resolved_chunk = true;
                 match answer {
-                    Answer::Accepted => entry.accepted(now.duration_since(head.sent_at)),
+                    Answer::Accepted => {
+                        call.accepted_chunk = true;
+                        // The server takes data, so whatever made earlier calls fail is over.
+                        self.backoff.reset();
+                        entry.accepted(now.duration_since(head.sent_at));
+                    }
                     Answer::Rejected(status) => {
+                        let status = status_text(status.code(), status.message());
                         debug!(
                             stream = self.stream_index,
                             sequence_number,
@@ -856,11 +937,9 @@ impl Session {
                         }
                     }
                     Answer::Rejected(status) => {
-                        if self.declaration_failed(schemas, status) > 0 {
-                            if let Some(call) = self.call.as_mut() {
-                                call.resolved_chunk = true;
-                            }
-                        }
+                        let for_good = !is_transient(status.code());
+                        let status = status_text(status.code(), status.message());
+                        self.declaration_failed(schemas, status, for_good);
                     }
                 }
             }
@@ -868,13 +947,22 @@ impl Session {
     }
 
     /// The server refused a declaration, with a `Rejected` or by ending the call on it.
-    /// Returns how many chunks were dropped.
+    /// `for_good` says whether it would refuse it again, whenever it is asked.
     ///
-    /// The server applies a declaration whole or not at all, so nothing in it is declared. One
-    /// refused schema takes its chunks with it. Several are declared again one per message, so
-    /// that a single bad schema costs only the chunks that use it and not the chunks of up to
-    /// 99 others.
-    fn declaration_failed(&mut self, schemas: Vec<Arc<SchemaEntry>>, status: String) -> usize {
+    /// The server applies a declaration whole or not at all, so nothing in it is declared.
+    /// Several schemas are declared again one per message, so that a single bad one costs only
+    /// the chunks that use it and not the chunks of up to 99 others.
+    ///
+    /// One schema refused alone takes with it the chunks held that use it. Refused for good, it
+    /// is also marked, so that it is never declared again: left unmarked, every later chunk
+    /// with the channel in it would be dropped whole, and with it the points of every healthy
+    /// channel packed next to it.
+    fn declaration_failed(
+        &mut self,
+        schemas: Vec<Arc<SchemaEntry>>,
+        status: String,
+        for_good: bool,
+    ) {
         let [schema] = schemas.as_slice() else {
             warn!(
                 stream = self.stream_index,
@@ -883,29 +971,36 @@ impl Session {
                 "the server refused a schema declaration; declaring its schemas one at a time"
             );
             self.isolate.extend(schemas.iter().map(|schema| schema.id));
-            return 0;
+            return;
         };
         self.isolate.remove(&schema.id);
+        if for_good {
+            schema.refuse(&status);
+            warn!(
+                stream = self.stream_index,
+                channel = %schema.key.descriptor.name,
+                %status,
+                "the server refused a schema for good; its points are dropped from now on"
+            );
+        } else {
+            debug!(
+                stream = self.stream_index,
+                channel = %schema.key.descriptor.name,
+                %status,
+                "the server could not take a schema; the chunks that wait for it are dropped"
+            );
+        }
         let error = WriteStreamError::DeclarationRejected(status);
         // Chunks in flight on this call had all their schemas accepted on it, so none of them
         // uses this one. With no call, nothing is in flight.
         let mut index = self.call.as_ref().map_or(0, |call| call.sent);
-        let mut dropped = 0;
         while index < self.pending.len() {
             if !self.pending[index].uses(schema.id) {
                 index += 1;
             } else if let Some(entry) = self.pending.remove(index) {
                 entry.dropped(&error);
-                dropped += 1;
             }
         }
-        debug!(
-            stream = self.stream_index,
-            channel = %schema.key.descriptor.name,
-            dropped_chunks = dropped,
-            "the server refused a schema"
-        );
-        dropped
     }
 
     /// Gives up the current call and decides what happens to what it left unanswered.
@@ -916,12 +1011,16 @@ impl Session {
         let head = call.in_flight.pop();
         let unanswered = call.in_flight.len() + usize::from(head.is_some());
         let got_response = call.got_response;
-        let mut resolved_chunk = call.resolved_chunk;
+        // A call the server accepted a chunk on worked, and what ended it says nothing about
+        // the next one. A call it accepted none on may fail the same way again, so the next
+        // one waits. Accepted declarations and rejected chunks do not count: a server that
+        // takes the declaration and then fails or refuses every chunk would be called in a
+        // tight loop.
+        let mut wait = !call.accepted_chunk;
         // This cancels the call. Whatever it still answers has nowhere to arrive, so a late
         // answer can't resolve a chunk that is about to be replayed.
         drop(call);
 
-        let mut backoff_always = false;
         let report = match end {
             CallEnd::LivenessTimeout => {
                 Some(WriteStreamError::LivenessTimeout(self.liveness_timeout))
@@ -929,22 +1028,36 @@ impl Session {
             CallEnd::ProtocolViolation(what) => Some(WriteStreamError::StreamEnded(format!(
                 "protocol violation: {what}"
             ))),
+            CallEnd::RequestsClosed => {
+                debug!(
+                    stream = self.stream_index,
+                    "the transport takes no more requests on an idle write stream; replacing it"
+                );
+                None
+            }
             CallEnd::Finished(status) => {
                 let kind = classify_end(status.as_ref());
                 let text = match &status {
                     Some(status) => status_text(status.code(), status.message()),
                     None => "the server closed the stream".to_string(),
                 };
-                if kind == EndKind::PoisonHead {
-                    // The server reads one message at a time: everything before the head was
-                    // answered and nothing after it was read. So the head is what the call
-                    // ended on, and replaying it would end the next call too.
-                    resolved_chunk |= self.drop_poison(head.map(|head| head.kind), &text);
-                }
                 match kind {
+                    EndKind::PoisonHead => {
+                        // The server reads one message at a time: everything before the head
+                        // was answered and nothing after it was read. So the head is what the
+                        // call ended on, and replaying it would end the next call too.
+                        let invalid = status
+                            .as_ref()
+                            .is_some_and(|status| status.code() == Code::InvalidArgument);
+                        self.drop_poison(head.map(|head| head.kind), &text, invalid);
+                        // One call per bad message is the price of dropping only that message.
+                        // With many of them in a row it must not also be a call per instant.
+                        wait = true;
+                        Some(WriteStreamError::StreamEnded(text))
+                    }
                     EndKind::Auth => {
                         // The token is fixed, so the next attempt is no likelier to work.
-                        backoff_always = true;
+                        wait = true;
                         Some(WriteStreamError::Auth(text))
                     }
                     kind if is_routine_end(kind, got_response) => {
@@ -961,15 +1074,10 @@ impl Session {
             }
         };
 
-        // A call that resolved a chunk worked, and what ended it says nothing about the next
-        // one. A call that did not may fail the same way again, so it waits. That includes a
-        // call that only had declarations accepted: a server that takes those and then dies
-        // on the chunk, every time, would otherwise be retried in a tight loop.
-        let delay = if resolved_chunk && !backoff_always {
-            self.backoff.reset();
-            Duration::ZERO
-        } else {
+        let delay = if wait {
             self.backoff.next_delay()
+        } else {
+            Duration::ZERO
         };
         self.retry_at = Instant::now().checked_add(delay);
 
@@ -985,14 +1093,13 @@ impl Session {
         }
     }
 
-    /// Drops what the message at the head of a call that ended on it can't deliver. Returns
-    /// whether a chunk was dropped.
-    fn drop_poison(&mut self, head: Option<InFlightKind>, status: &str) -> bool {
+    /// Drops what the message at the head of a call that ended on it can't deliver. `invalid`
+    /// says the call ended with `INVALID_ARGUMENT`, and not on the message's size.
+    fn drop_poison(&mut self, head: Option<InFlightKind>, status: &str, invalid: bool) {
         match head {
             Some(InFlightKind::Chunk { id }) => match self.pending.pop_front() {
                 Some(entry) if entry.id == id => {
                     entry.dropped(&WriteStreamError::PoisonMessage(status.to_string()));
-                    true
                 }
                 other => {
                     if let Some(entry) = other {
@@ -1003,14 +1110,15 @@ impl Session {
                         "the oldest chunk held is not the one the call ended on"
                     );
                     debug_assert!(false, "in-flight chunks and pending chunks disagree");
-                    false
                 }
             },
+            // A schema that fails validation always will. One schema is far too small to be
+            // over the size limit, so a call that ended that way says nothing lasting about it.
             Some(InFlightKind::Declaration { schemas }) => {
-                self.declaration_failed(schemas, status.to_string()) > 0
+                self.declaration_failed(schemas, status.to_string(), invalid);
             }
             // Nothing was unanswered, so no message is to blame.
-            None => false,
+            None => {}
         }
     }
 }
@@ -1050,6 +1158,7 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use nominal_api::tonic::nominal::channel_writer::v2::ChannelType;
+    use nominal_api::tonic::nominal::channel_writer::v2::Rejected;
     use tokio::runtime::Handle;
     use tokio::task::JoinHandle;
 
@@ -1084,7 +1193,7 @@ mod tests {
         accounting: Arc<Accounting>,
         unflushed: Arc<AtomicUsize>,
         listener: Arc<RecordingListener>,
-        input: Option<mpsc::Sender<BuiltChunk>>,
+        input: Option<mpsc::Sender<QueuedChunk>>,
         session: JoinHandle<()>,
         chunks: u64,
         points: u64,
@@ -1143,31 +1252,32 @@ mod tests {
             }
         }
 
-        /// What the pool does before it hands a chunk over: its points count as unflushed and
-        /// its bytes are taken from the budget.
-        fn account(&mut self, chunk: &BuiltChunk) {
+        /// What the pool does before it hands a chunk over: its points count as unflushed, its
+        /// bytes are taken from the budget, and it is wrapped for the queue.
+        fn account(&mut self, chunk: BuiltChunk) -> QueuedChunk {
             self.unflushed.fetch_add(chunk.points, Ordering::Release);
             self.accounting.budget.acquire(chunk.budget_bytes());
             self.chunks += 1;
             self.points += chunk.points as u64;
+            QueuedChunk::new(chunk, Arc::clone(&self.accounting))
         }
 
-        fn input(&self) -> &mpsc::Sender<BuiltChunk> {
+        fn input(&self) -> &mpsc::Sender<QueuedChunk> {
             self.input.as_ref().expect("the input is closed")
         }
 
         async fn send(&mut self, chunk: BuiltChunk) {
-            self.account(&chunk);
-            let sent = tokio::time::timeout(FOREVER, self.input().send(chunk)).await;
+            let queued = self.account(chunk);
+            let sent = tokio::time::timeout(FOREVER, self.input().send(queued)).await;
             sent.expect("the session stopped taking chunks")
                 .expect("the session is gone");
         }
 
         /// Sends from outside a runtime, as the pool's batch threads do.
         fn send_blocking(&mut self, chunk: BuiltChunk) {
-            self.account(&chunk);
+            let queued = self.account(chunk);
             self.input()
-                .blocking_send(chunk)
+                .blocking_send(queued)
                 .expect("the session is gone");
         }
 
@@ -1176,8 +1286,7 @@ mod tests {
             let Ok(permit) = self.input().clone().try_reserve_owned() else {
                 return false;
             };
-            self.account(&chunk);
-            permit.send(chunk);
+            permit.send(self.account(chunk));
             true
         }
 
@@ -1629,7 +1738,8 @@ mod tests {
     async fn rejected_declaration_drops_only_the_chunks_that_need_the_refused_schema() {
         let server = FakeChannelWriter::new();
         server.set_response_delay(Duration::from_millis(10));
-        server.reject_declarations_when(Status::permission_denied("no access"), |declaration| {
+        let refused = Status::failed_precondition("the channel exists with another type");
+        server.reject_declarations_when(refused, |declaration| {
             declaration
                 .schemas
                 .iter()
@@ -1647,12 +1757,11 @@ mod tests {
         harness.send(double_chunk(&[(&a, &[2])])).await;
         let finished = harness.finish().await;
 
+        let reason = "FAILED_PRECONDITION: the channel exists with another type";
         assert_eq!(
             finished.dropped,
             vec![DroppedPoints {
-                error: WriteStreamError::DeclarationRejected(
-                    "PERMISSION_DENIED: no access".to_string()
-                ),
+                error: WriteStreamError::DeclarationRejected(reason.to_string()),
                 channels: vec![(channel("b"), 2), (channel("c"), 1)],
             }]
         );
@@ -1668,23 +1777,101 @@ mod tests {
             .map(|message| (message.request.clone(), message.outcome))
             .collect();
         let declare = |ids: &[SchemaId]| ReceivedRequest::DeclareSchemas(ids.to_vec());
+        let rejected = Outcome::Rejected(Code::FailedPrecondition);
         assert_eq!(
             declarations,
             vec![
                 (declare(&[1]), Outcome::Accepted),
-                (declare(&[2, 3]), Outcome::Rejected(Code::PermissionDenied)),
-                (declare(&[2]), Outcome::Rejected(Code::PermissionDenied)),
+                (declare(&[2, 3]), rejected),
+                (declare(&[2]), rejected),
                 (declare(&[3]), Outcome::Accepted),
             ]
         );
+        // Only the schema that was refused on its own is marked. The one that was refused in
+        // its company is not.
+        assert_eq!(b.refusal(), Some(reason));
+        assert_eq!(c.refusal(), None);
         // A rejection does not end the call, and is not a stream error.
         assert_eq!(calls.len(), 1);
         assert!(finished.stream_errors.is_empty());
         assert_eq!(server.declare_before_use_violations(), no_violations());
     }
 
+    /// One channel the server will never take, pushed next to nine healthy ones. The refusal is
+    /// remembered, so the healthy channels get through as soon as the builder stops packing the
+    /// refused one beside them.
     #[tokio::test(start_paused = true)]
-    async fn a_refused_schema_is_declared_again_for_a_later_chunk() {
+    async fn a_schema_refused_for_good_is_never_declared_again() {
+        let server = FakeChannelWriter::new();
+        let refused = Status::failed_precondition("the channel exists with another type");
+        server.reject_declarations_when(refused, |declaration| {
+            declaration
+                .schemas
+                .iter()
+                .any(|schema| schema.channel == "bad")
+        });
+        let mut harness = Harness::start(connector(&server), WriteStreamOpts::default());
+        let bad = doubles(1, "bad");
+        let good: Vec<_> = (0..9)
+            .map(|index| doubles(index + 2, &format!("good-{index}")))
+            .collect();
+        let flush = |timestamp: i64, with_bad: bool| {
+            let timestamps = [timestamp];
+            let mut columns: Vec<(&Arc<SchemaEntry>, &[i64])> = Vec::new();
+            if with_bad {
+                columns.push((&bad, &timestamps));
+            }
+            columns.extend(good.iter().map(|schema| (schema, &timestamps[..])));
+            double_chunk(&columns)
+        };
+        let reason = "FAILED_PRECONDITION: the channel exists with another type";
+
+        harness.send(double_chunk(&[(&bad, &[1])])).await;
+        idle().await;
+        assert_eq!(bad.refusal(), Some(reason));
+
+        // Chunks built before the builder saw the refusal still hold the refused channel. They
+        // can't be sent, and the server is not asked about the schema again.
+        harness.send(flush(2, true)).await;
+        harness.send(flush(3, true)).await;
+        // From then on the builder leaves the channel out.
+        for timestamp in 4..=20 {
+            harness.send(flush(timestamp, false)).await;
+        }
+        let finished = harness.finish().await;
+
+        for healthy in &good {
+            assert_eq!(
+                server.timestamps(&healthy.key.descriptor),
+                (4..=20).collect::<Vec<i64>>()
+            );
+        }
+        assert_eq!(server.timestamps(&channel("bad")), Vec::<i64>::new());
+        assert_eq!(finished.metrics.points_acked, 9 * 17);
+        assert_eq!(finished.dropped.len(), 3);
+        for dropped in &finished.dropped {
+            assert_eq!(
+                dropped.error,
+                WriteStreamError::DeclarationRejected(reason.to_string())
+            );
+        }
+
+        let calls = server.calls();
+        let declarations_of_the_refused_schema = calls
+            .iter()
+            .flat_map(|call| call.declarations())
+            .filter(|message| {
+                matches!(&message.request, ReceivedRequest::DeclareSchemas(ids) if ids.contains(&1))
+            })
+            .count();
+        assert_eq!(declarations_of_the_refused_schema, 1);
+        assert_eq!(calls.len(), 1);
+        assert!(finished.stream_errors.is_empty());
+        assert_eq!(server.declare_before_use_violations(), no_violations());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_schema_the_server_could_not_take_is_declared_again_for_a_later_chunk() {
         let server = FakeChannelWriter::new();
         server.reject_declarations_when(Status::internal("try later"), |_| true);
         let mut harness = Harness::start(connector(&server), WriteStreamOpts::default());
@@ -1707,6 +1894,8 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![&rejected, &rejected]
         );
+        // `INTERNAL` says the server failed, not that the schema is wrong.
+        assert_eq!(a.refusal(), None);
         assert_eq!(server.timestamps(&channel("a")), vec![3]);
         assert_eq!(server.calls()[0].declarations().len(), 3);
         assert_eq!(server.calls_opened(), 1);
@@ -1726,6 +1915,7 @@ mod tests {
 
         harness.send(double_chunk(&[(&a, &[1])])).await;
         idle().await;
+        let started = Instant::now();
         // Its declaration of two schemas ends the call. On the next call they go one by one,
         // and the bad one ends that call too.
         harness.send(double_chunk(&[(&b, &[1]), (&c, &[1])])).await;
@@ -1751,7 +1941,82 @@ mod tests {
                 WriteStreamError::StreamEnded(status.to_string())
             ]
         );
+        // A schema that fails validation always will, so the server is not asked again.
+        assert_eq!(b.refusal(), Some(status));
+        assert_eq!(c.refusal(), None);
+        // Each call that ended on a message is followed by the backoff: 100 ms after the
+        // first, which had delivered a chunk, and 200 ms after the second, which had not.
+        assert_elapsed(started, Duration::from_millis(300));
         assert_eq!(server.declare_before_use_violations(), no_violations());
+    }
+
+    // -- A refused token ---------------------------------------------------------------------
+
+    /// What a token that expires mid-stream looks like: the call stays up, and the server
+    /// answers every chunk on it with `Rejected`. None of that is about the chunks.
+    #[tokio::test(start_paused = true)]
+    async fn chunks_rejected_for_the_token_are_kept_and_replayed() {
+        let server = FakeChannelWriter::new();
+        server.reject_chunks_when(Status::unauthenticated("the token has expired"), |_| true);
+        let mut harness = Harness::start(connector(&server), WriteStreamOpts::default());
+        let started = Instant::now();
+        for chunk in series(&doubles(1, "a"), 3, 2) {
+            harness.send(chunk).await;
+        }
+
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        // Calls at 0, 100, 300 and 700 ms. Each had its declaration accepted and its first
+        // chunk refused, and was given up for that.
+        let error = WriteStreamError::Auth("UNAUTHENTICATED: the token has expired".to_string());
+        assert_eq!(server.calls_opened(), 4);
+        assert_eq!(
+            harness.listener.stream_errors(),
+            vec![(0, error.clone()); 4]
+        );
+        assert!(harness.listener.dropped().is_empty());
+        assert_eq!(harness.accounting.snapshot().rejected_messages, 0);
+        assert_eq!(harness.in_flight(), 0);
+
+        // The token works again.
+        server.clear_faults();
+        let finished = harness.finish().await;
+        assert_eq!(
+            server.timestamps(&channel("a")),
+            (1..=6).collect::<Vec<i64>>()
+        );
+        assert_eq!(server.duplicate_points(), 0);
+        assert!(finished.dropped.is_empty());
+        assert_eq!(finished.metrics.messages_acked, 3);
+        assert_eq!(finished.stream_errors, vec![error; 4]);
+        // The fifth call came 800 ms after the fourth: the backoff kept growing.
+        assert_elapsed(started, Duration::from_millis(1500));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_declaration_rejected_for_the_token_refuses_no_schema() {
+        let server = FakeChannelWriter::new();
+        server.reject_declarations_when(Status::permission_denied("no access"), |_| true);
+        let mut harness = Harness::start(connector(&server), WriteStreamOpts::default());
+        let a = doubles(1, "a");
+        let started = Instant::now();
+        harness.send(double_chunk(&[(&a, &[1, 2])])).await;
+
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let error = WriteStreamError::Auth("PERMISSION_DENIED: no access".to_string());
+        assert_eq!(
+            harness.listener.stream_errors(),
+            vec![(0, error.clone()); 3]
+        );
+        assert!(harness.listener.dropped().is_empty());
+        assert_eq!(a.refusal(), None);
+
+        server.clear_faults();
+        let finished = harness.finish().await;
+        assert_eq!(server.timestamps(&channel("a")), vec![1, 2]);
+        assert!(finished.dropped.is_empty());
+        assert_eq!(finished.stream_errors, vec![error; 3]);
+        assert_eq!(a.refusal(), None);
+        assert_elapsed(started, Duration::from_millis(700));
     }
 
     // -- Answers -----------------------------------------------------------------------------
@@ -1931,7 +2196,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn gives_up_a_call_whose_requests_are_refused_and_whose_end_never_comes() {
+    async fn replaces_a_call_that_takes_no_more_requests_and_has_nothing_unanswered() {
         let (connector, mut calls) = ManualConnector::new();
         let mut harness = Harness::start(connector, WriteStreamOpts::default());
         harness
@@ -1942,7 +2207,8 @@ mod tests {
         let mut first = next_call(&mut calls).await;
         assert_eq!(read(&mut first).await, 1);
         first.accept(&[1]);
-        // The transport stops taking requests, but the response stream stays open and silent.
+        // The transport stops taking requests before the chunk is sent, and the response
+        // stream stays open and silent.
         let ManualCall {
             requests,
             responses: _still_open,
@@ -1956,13 +2222,140 @@ mod tests {
         second.accept(&[2]);
         let finished = harness.finish().await;
 
+        // Nothing was lost and nothing timed out, so there is nothing to report. The first
+        // call had delivered no chunk, so the second waited for the backoff, and for no more
+        // than that.
+        assert!(finished.stream_errors.is_empty());
+        assert_elapsed(started, Duration::from_millis(100));
+        assert_eq!(finished.metrics.replayed_messages, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_call_whose_transport_went_away_is_replaced_without_an_error() {
+        let (connector, mut calls) = ManualConnector::new();
+        let mut harness = Harness::start(connector, WriteStreamOpts::default());
+        let a = doubles(1, "a");
+        harness.send(double_chunk(&[(&a, &[1])])).await;
+
+        let mut first = next_call(&mut calls).await;
+        assert_eq!(read(&mut first).await, 1);
+        first.accept(&[1]);
+        assert_eq!(read(&mut first).await, 2);
+        first.accept(&[2]);
+        idle().await;
+        assert_eq!(harness.accounting.snapshot().messages_acked, 1);
+
+        // The call is lost while nothing is going on, and its response stream never says so.
+        let ManualCall {
+            requests,
+            responses: _still_open,
+        } = first;
+        drop(requests);
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+
+        let resumed = Instant::now();
+        harness.send(double_chunk(&[(&a, &[2])])).await;
+        let mut second = next_call(&mut calls).await;
+        assert_eq!(read(&mut second).await, 1);
+        second.accept(&[1]);
+        assert_eq!(read(&mut second).await, 2);
+        second.accept(&[2]);
+        let finished = harness.finish().await;
+
+        // No liveness timeout: no message ever waited for an answer. The lost call had
+        // delivered a chunk, so its replacement is opened at once.
+        assert!(finished.stream_errors.is_empty());
+        assert_elapsed(resumed, Duration::ZERO);
+        assert_eq!(finished.metrics.messages_acked, 2);
+        assert_eq!(finished.metrics.reconnects, 1);
+    }
+
+    /// Leaves a hand-driven call with its first chunk sent and unread, a second chunk waiting
+    /// to be sent, and the transport no longer taking requests.
+    async fn closed_to_requests_with_a_chunk_unanswered(
+        harness: &mut Harness,
+        calls: &mut mpsc::UnboundedReceiver<ManualCall>,
+    ) -> mpsc::UnboundedSender<Result<WriteStreamResponse, Status>> {
+        for chunk in series(&doubles(1, "a"), 2, 1) {
+            harness.send(chunk).await;
+        }
+        let mut call = next_call(calls).await;
+        assert_eq!(read(&mut call).await, 1);
+        call.accept(&[1]);
+        idle().await;
+        // The first chunk is in the request queue, and the second waits for room in it.
+        assert_eq!(call.requests.len(), 1);
+        assert_eq!(harness.in_flight(), 1);
+        let ManualCall {
+            requests,
+            responses,
+        } = call;
+        drop(requests);
+        idle().await;
+        responses
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_that_takes_no_more_requests_is_kept_for_the_status_of_its_unanswered_message() {
+        let (connector, mut calls) = ManualConnector::new();
+        let mut harness = Harness::start(connector, WriteStreamOpts::default());
+        let responses = closed_to_requests_with_a_chunk_unanswered(&mut harness, &mut calls).await;
+
+        // The status comes after the transport has let go of the requests. It still decides
+        // what happens to the unanswered chunk: this one is not to be sent again.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(harness.in_flight(), 1);
+        responses
+            .send(Err(Status::invalid_argument("chunk.channels: too many")))
+            .unwrap();
+
+        let mut second = next_call(&mut calls).await;
+        assert_eq!(read(&mut second).await, 1);
+        second.accept(&[1]);
+        assert_eq!(read(&mut second).await, 2);
+        second.accept(&[2]);
+        let finished = harness.finish().await;
+
+        let status = "INVALID_ARGUMENT: chunk.channels: too many";
+        assert_eq!(
+            finished.dropped,
+            vec![DroppedPoints {
+                error: WriteStreamError::PoisonMessage(status.to_string()),
+                channels: vec![(channel("a"), 1)],
+            }]
+        );
+        assert_eq!(finished.metrics.messages_acked, 1);
+        assert_eq!(finished.metrics.replayed_messages, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_that_takes_no_more_requests_and_never_ends_runs_into_the_liveness_timeout() {
+        let (connector, mut calls) = ManualConnector::new();
+        let mut harness = Harness::start(connector, WriteStreamOpts::default());
+        let started = Instant::now();
+        let _still_open =
+            closed_to_requests_with_a_chunk_unanswered(&mut harness, &mut calls).await;
+
+        let mut second = next_call(&mut calls).await;
+        assert_eq!(read(&mut second).await, 1);
+        second.accept(&[1]);
+        for sequence_number in 2..=3 {
+            assert_eq!(read(&mut second).await, sequence_number);
+            second.accept(&[sequence_number]);
+        }
+        let finished = harness.finish().await;
+
+        // This time a message did wait for an answer that never came.
         let liveness = WriteStreamOpts::default().liveness_timeout;
         assert_eq!(
             finished.stream_errors,
             vec![WriteStreamError::LivenessTimeout(liveness)]
         );
-        // The liveness timeout, then the first backoff.
+        // The chunk was sent right at the start. The call that timed out had delivered nothing,
+        // so the next one waited for the backoff.
         assert_elapsed(started, liveness + Duration::from_millis(100));
+        assert_eq!(finished.metrics.messages_acked, 2);
+        assert_eq!(finished.metrics.replayed_messages, 1);
     }
 
     // -- When a call ends --------------------------------------------------------------------
@@ -1973,23 +2366,6 @@ mod tests {
             (None, EndKind::Closed),
             (
                 Some(Status::invalid_argument("chunk.channels: too many")),
-                EndKind::PoisonHead,
-            ),
-            (Some(message_too_large()), EndKind::PoisonHead),
-            (
-                Some(Status::resource_exhausted(
-                    "grpc: received message larger than max (60000000 vs. 52428800)",
-                )),
-                EndKind::PoisonHead,
-            ),
-            (
-                Some(Status::resource_exhausted(
-                    "Request MESSAGE SIZE over limit",
-                )),
-                EndKind::PoisonHead,
-            ),
-            (
-                Some(Status::resource_exhausted("payload too large")),
                 EndKind::PoisonHead,
             ),
             (Some(lifetime_expired()), EndKind::LifetimeExpired),
@@ -2020,6 +2396,79 @@ mod tests {
     }
 
     #[test]
+    fn only_a_grpc_runtimes_own_words_mean_an_oversized_message() {
+        // What grpc-java says, by where it notices, and what grpc-go says.
+        let oversized = [
+            "gRPC message exceeds maximum size 52428800: 60000000",
+            "Compressed gRPC message exceeds maximum size 52428800: 52428801 bytes read",
+            "Decompressed gRPC message exceeds maximum size 52428800",
+            "grpc: received message larger than max (60000000 vs. 52428800)",
+        ];
+        for text in oversized {
+            let status = Status::resource_exhausted(text);
+            assert_eq!(classify_end(Some(&status)), EndKind::PoisonHead, "{text}");
+        }
+        assert_eq!(
+            classify_end(Some(&message_too_large())),
+            EndKind::PoisonHead
+        );
+
+        // Lifetime expiry and load shedding in words that are near those. Each of these ends a
+        // call whose head is a healthy chunk, which has to be replayed.
+        let not_oversized = [
+            "Stream exceeds maximum lifetime of PT10M",
+            "Too many requests: inbound message queue size limit reached",
+            "request rate too large for this tenant",
+            "Request MESSAGE SIZE over limit",
+            "payload too large",
+        ];
+        for text in not_oversized {
+            let status = Status::resource_exhausted(text);
+            assert_eq!(
+                classify_end(Some(&status)),
+                EndKind::LifetimeExpired,
+                "{text}"
+            );
+        }
+
+        // The words only count with the code the runtimes use for them.
+        let status = Status::internal("gRPC message exceeds maximum size 52428800: 60000000");
+        assert_eq!(classify_end(Some(&status)), EndKind::Abnormal);
+    }
+
+    #[test]
+    fn only_failures_that_may_pass_are_transient() {
+        let transient = [
+            Code::Unavailable,
+            Code::Internal,
+            Code::Unknown,
+            Code::DeadlineExceeded,
+            Code::ResourceExhausted,
+            Code::Aborted,
+            Code::Cancelled,
+        ];
+        let for_good = [
+            Code::InvalidArgument,
+            Code::NotFound,
+            Code::AlreadyExists,
+            Code::FailedPrecondition,
+            Code::OutOfRange,
+            Code::Unimplemented,
+            Code::DataLoss,
+        ];
+        let auth = [Code::Unauthenticated, Code::PermissionDenied];
+        for code in transient {
+            assert!(is_transient(code) && !is_auth(code), "{code:?}");
+        }
+        for code in for_good {
+            assert!(!is_transient(code) && !is_auth(code), "{code:?}");
+        }
+        for code in auth {
+            assert!(is_auth(code) && !is_transient(code), "{code:?}");
+        }
+    }
+
+    #[test]
     fn only_healthy_calls_end_quietly() {
         for kind in [
             EndKind::LifetimeExpired,
@@ -2041,16 +2490,27 @@ mod tests {
             status_text(Code::ResourceExhausted, "too big"),
             "RESOURCE_EXHAUSTED: too big"
         );
-        let rejected = RpcStatus {
+        let rejected = rejection_status(Some(RpcStatus {
             code: Code::InvalidArgument as i32,
             message: "The schema ID is not declared on this stream.".to_string(),
             details: Vec::new(),
-        };
+        }));
         assert_eq!(
-            rpc_status_text(Some(&rejected)),
+            status_text(rejected.code(), rejected.message()),
             "INVALID_ARGUMENT: The schema ID is not declared on this stream."
         );
-        assert_eq!(rpc_status_text(None), "UNKNOWN: the server gave no status");
+        let no_status = rejection_status(None);
+        assert_eq!(
+            status_text(no_status.code(), no_status.message()),
+            "UNKNOWN: the server gave no status"
+        );
+        // A code this client does not know is no verdict either.
+        let unheard_of = rejection_status(Some(RpcStatus {
+            code: 99,
+            message: String::new(),
+            details: Vec::new(),
+        }));
+        assert_eq!(unheard_of.code(), Code::Unknown);
     }
 
     #[test]
@@ -2113,6 +2573,24 @@ mod tests {
             ServerCallEnd::Status(Code::ResourceExhausted),
         )
         .await;
+    }
+
+    /// `RESOURCE_EXHAUSTED` in words that mention sizes, maximums and messages without being a
+    /// gRPC runtime's for an oversized message: the chunk the call ended on is healthy, and is
+    /// replayed like the rest.
+    #[tokio::test(start_paused = true)]
+    async fn resource_exhausted_in_other_words_drops_nothing() {
+        for text in [
+            "Stream exceeds maximum lifetime of PT10M",
+            "Too many requests: inbound message queue size limit reached",
+            "request rate too large for this tenant",
+        ] {
+            replays_quietly_after(
+                End::Status(Status::resource_exhausted(text)),
+                ServerCallEnd::Status(Code::ResourceExhausted),
+            )
+            .await;
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -2185,12 +2663,17 @@ mod tests {
         server.set_response_delay(Duration::from_millis(10));
         poison(&server);
         let mut harness = Harness::start(connector(&server), WriteStreamOpts::default());
+        let started = Instant::now();
         // The third chunk, with timestamps 5 and 6, is the one the server can't take.
         for chunk in series(&doubles(1, "a"), 5, 2) {
             harness.send(chunk).await;
         }
         let finished = harness.finish().await;
 
+        // 30 ms for the three answers of the first call, which ended on the fourth message it
+        // read. Then the backoff, although that call delivered two chunks: it starts over at
+        // each accepted chunk, so this is the shortest wait. Then 30 ms on the second call.
+        assert_elapsed(started, Duration::from_millis(160));
         assert_eq!(
             finished.dropped,
             vec![DroppedPoints {
@@ -2330,6 +2813,85 @@ mod tests {
         // The server answered on each of those calls, so their ends are not reported.
         assert!(finished.stream_errors.is_empty());
         assert_eq!(finished.metrics.replayed_messages, 3);
+    }
+
+    /// Every chunk ends its call. Dropping a chunk is not progress: if it reset the backoff, 50
+    /// calls would be opened without a pause between them.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_of_poison_chunks_is_dropped_at_the_pace_of_the_backoff() {
+        const CHUNKS: usize = 50;
+        let (initial, max) = (Duration::from_millis(100), Duration::from_secs(1));
+        let server = FakeChannelWriter::new();
+        server.fail_validation_of_chunks_when(|_| true);
+        let opts = WriteStreamOpts::default().with_reconnect_backoff(initial, max);
+        // Room for every chunk, so that the session is not paced by the test.
+        let mut harness = Harness::start_on(&Handle::current(), connector(&server), opts, CHUNKS);
+        let started = Instant::now();
+        for chunk in series(&doubles(1, "a"), CHUNKS, 1) {
+            harness.send(chunk).await;
+        }
+
+        // Calls at 0, 100, 300 and 700 ms, and the next one at 1.5 s.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(server.calls_opened(), 4);
+
+        let finished = harness.finish().await;
+        // Each chunk costs a call, and every call but the first waits for the backoff, which
+        // no call resets because none delivers anything.
+        let mut backoff = Backoff::new(initial, max);
+        let waited: Duration = (1..CHUNKS).map(|_| backoff.next_delay()).sum();
+        assert_eq!(waited, Duration::from_millis(46_500));
+        assert_elapsed(started, waited);
+        assert_eq!(server.calls_opened(), CHUNKS);
+        assert_eq!(finished.metrics.reconnects, CHUNKS as u64 - 1);
+
+        let status = "INVALID_ARGUMENT: injected validation failure";
+        assert_eq!(
+            finished.dropped,
+            vec![
+                DroppedPoints {
+                    error: WriteStreamError::PoisonMessage(status.to_string()),
+                    channels: vec![(channel("a"), 1)],
+                };
+                CHUNKS
+            ]
+        );
+        assert_eq!(
+            finished.stream_errors,
+            vec![WriteStreamError::StreamEnded(status.to_string()); CHUNKS]
+        );
+        assert!(server.timestamps(&channel("a")).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_on_which_every_chunk_was_refused_is_followed_by_the_backoff() {
+        let server = FakeChannelWriter::new();
+        server.reject_chunks_when(Status::invalid_argument("bad points"), |_| true);
+        // Each call answers its declaration and one chunk, and then the server drains.
+        server.end_calls_after(3, 2, End::Status(shutting_down()));
+        let mut harness = Harness::start(connector(&server), WriteStreamOpts::default());
+        let started = Instant::now();
+        for chunk in series(&doubles(1, "a"), 3, 1) {
+            harness.send(chunk).await;
+        }
+        let finished = harness.finish().await;
+
+        // A refusal is an answer, but not a sign that the next call will get anywhere: 100 ms
+        // before the second call and 200 ms before the third.
+        assert_elapsed(started, Duration::from_millis(300));
+        assert_eq!(server.calls_opened(), 3);
+        assert_eq!(
+            finished.dropped,
+            vec![
+                DroppedPoints {
+                    error: WriteStreamError::Rejected("INVALID_ARGUMENT: bad points".to_string()),
+                    channels: vec![(channel("a"), 1)],
+                };
+                3
+            ]
+        );
+        // The server answered on each call and ended it the ordinary way.
+        assert!(finished.stream_errors.is_empty());
     }
 
     #[tokio::test(start_paused = true)]
@@ -2485,16 +3047,29 @@ mod tests {
 
     // -- A session that stops early ----------------------------------------------------------
 
-    fn assert_all_dropped_because_the_task_stopped(dropped: &[DroppedPoints], expected: usize) {
-        assert_eq!(dropped.len(), expected);
-        for event in dropped {
-            assert_eq!(
-                event.error,
-                WriteStreamError::StreamEnded(
-                    "the stream task stopped before the chunk was acknowledged".to_string()
-                )
-            );
-        }
+    /// Checks that every chunk dropped was dropped because the session stopped: `held` of them
+    /// by the session, which had taken them, and `queued` by its input queue, where they still
+    /// were.
+    fn assert_dropped_because_the_task_stopped(
+        dropped: &[DroppedPoints],
+        held: usize,
+        queued: usize,
+    ) {
+        let dropped_with = |reason: &str| {
+            let error = WriteStreamError::StreamEnded(reason.to_string());
+            dropped.iter().filter(|event| event.error == error).count()
+        };
+        assert_eq!(
+            dropped_with("the stream task stopped before the chunk was acknowledged"),
+            held,
+            "chunks the session held"
+        );
+        assert_eq!(
+            dropped_with("the stream's task stopped before it took the chunk"),
+            queued,
+            "chunks in the session's queue"
+        );
+        assert_eq!(dropped.len(), held + queued);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2524,7 +3099,7 @@ mod tests {
         let finished = harness.resolved();
         // The chunk the server accepted is not resolved a second time.
         assert_eq!(finished.metrics.messages_acked, 1);
-        assert_all_dropped_because_the_task_stopped(&finished.dropped, 7);
+        assert_dropped_because_the_task_stopped(&finished.dropped, 3, 4);
         assert_eq!(finished.metrics.dropped_points, 7);
         // What a sender tries next comes straight back to it.
         assert!(harness.input().is_closed());
@@ -2559,7 +3134,7 @@ mod tests {
         harness.abort().await;
         let finished = harness.resolved();
         assert_eq!(finished.metrics.messages_acked, 1);
-        assert_all_dropped_because_the_task_stopped(&finished.dropped, 8);
+        assert_dropped_because_the_task_stopped(&finished.dropped, 4, 4);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2597,14 +3172,35 @@ mod tests {
         let stopped = (&mut harness.session).await;
         assert!(stopped.unwrap_err().is_panic());
         let finished = harness.resolved();
-        assert_all_dropped_because_the_task_stopped(&finished.dropped, 3);
+        // It had taken the first chunk when it went to open a call.
+        assert_dropped_because_the_task_stopped(&finished.dropped, 1, 2);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn teardown_does_not_wait_forever_for_a_reserved_slot() {
+    async fn a_chunk_put_in_the_queue_after_the_session_stopped_resolves_itself() {
         let server = FakeChannelWriter::new();
         let mut harness = Harness::start(connector(&server), WriteStreamOpts::default());
-        // A sender that has taken a slot in the input channel and never fills it.
+        // A sender that found room in the input channel before the session stopped, and puts
+        // its chunk in afterwards. The session can't wait for it: nothing says it will come.
+        let slot = harness.input().clone().reserve_owned().await.unwrap();
+        harness.abort().await;
+        assert!(harness.input().is_closed());
+
+        let queued = harness.account(double_chunk(&[(&doubles(1, "a"), &[1, 2])]));
+        drop(slot.send(queued));
+        // Nobody reads the queue any more, and the chunk is in it.
+        assert_eq!(harness.unflushed.load(Ordering::Acquire), 2);
+
+        // The queue goes away with its last sender, and the chunk reports itself then.
+        harness.input = None;
+        let finished = harness.resolved();
+        assert_dropped_because_the_task_stopped(&finished.dropped, 0, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn teardown_does_not_wait_for_a_slot_that_is_never_filled() {
+        let server = FakeChannelWriter::new();
+        let mut harness = Harness::start(connector(&server), WriteStreamOpts::default());
         let slot = harness.input().clone().reserve_owned().await.unwrap();
 
         harness.abort().await;
@@ -2657,7 +3253,7 @@ mod tests {
         drop(runtime);
         let finished = harness.resolved();
         assert_eq!(finished.metrics.messages_acked, 1);
-        assert_all_dropped_because_the_task_stopped(&finished.dropped, 6);
+        assert_dropped_because_the_task_stopped(&finished.dropped, 2, 4);
     }
 
     #[test]
@@ -2677,7 +3273,7 @@ mod tests {
         });
         let finished = harness.resolved();
         assert_eq!(finished.metrics.messages_acked, 1);
-        assert_all_dropped_because_the_task_stopped(&finished.dropped, 6);
+        assert_dropped_because_the_task_stopped(&finished.dropped, 2, 4);
     }
 
     #[test]
@@ -2700,8 +3296,280 @@ mod tests {
 
         drop(runtime);
         let finished = harness.resolved();
-        assert_all_dropped_because_the_task_stopped(&finished.dropped, 4);
+        assert_dropped_because_the_task_stopped(&finished.dropped, 0, 4);
         assert_eq!(server.calls_opened(), 0);
+    }
+
+    // -- A server that breaks the protocol ----------------------------------------------------
+
+    /// Names the seed of a randomized run that failed, so that it can be run again alone.
+    struct NameSeedOnPanic(u64);
+
+    impl Drop for NameSeedOnPanic {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                eprintln!("the failing seed is {}", self.0);
+            }
+        }
+    }
+
+    /// Plays the server's end of a [`ManualConnector`] the way no real server would: it answers
+    /// out of order, twice, or not at all, refuses with any code or none, ends calls with any
+    /// status, and stops reading without ending them. From call `hostile_calls + 1` on it
+    /// accepts everything. Returns how many calls the session opened.
+    async fn hostile_server(
+        mut calls: mpsc::UnboundedReceiver<ManualCall>,
+        seed: u64,
+        hostile_calls: usize,
+    ) -> usize {
+        const REFUSALS: [Option<Code>; 8] = [
+            Some(Code::Internal),
+            Some(Code::Unavailable),
+            Some(Code::FailedPrecondition),
+            Some(Code::InvalidArgument),
+            Some(Code::NotFound),
+            Some(Code::Unauthenticated),
+            Some(Code::PermissionDenied),
+            None,
+        ];
+        let mut rng = TestRng::new(seed);
+        let mut opened = 0;
+        // The response sides of calls that stopped reading and never ended.
+        let mut never_ended = Vec::new();
+        while let Some(mut call) = calls.recv().await {
+            opened += 1;
+            let mut unanswered: VecDeque<u64> = VecDeque::new();
+            loop {
+                let request = tokio::select! {
+                    request = call.requests.recv() => request,
+                    () = call.responses.closed() => None,
+                };
+                let Some(request) = request else {
+                    break;
+                };
+                let sequence_number = request.sequence_number;
+                unanswered.push_back(sequence_number);
+                if opened > hostile_calls {
+                    call.accept(&[sequence_number]);
+                    continue;
+                }
+                match rng.below(40) {
+                    // Holds the answer back.
+                    0..=3 => {}
+                    // Answers a message that was never sent, then nothing, then with nothing.
+                    4 => call.accept(&[sequence_number + 7]),
+                    5 => call.accept(&[]),
+                    6 => {
+                        let _ = call
+                            .responses
+                            .send(Ok(WriteStreamResponse { response: None }));
+                    }
+                    // Answers the oldest message twice.
+                    7 => {
+                        let head = unanswered.pop_front().unwrap();
+                        call.accept(&[head, head]);
+                    }
+                    // Refuses the oldest message, for the token, for good, for now, or without
+                    // saying why.
+                    8..=11 => {
+                        let head = unanswered.pop_front().unwrap();
+                        let status =
+                            REFUSALS[rng.below(REFUSALS.len() as u64) as usize].map(|code| {
+                                RpcStatus {
+                                    code: code as i32,
+                                    message: "no".to_string(),
+                                    details: Vec::new(),
+                                }
+                            });
+                        let rejected = Rejected {
+                            sequence_number: head,
+                            status,
+                        };
+                        let _ = call.responses.send(Ok(WriteStreamResponse {
+                            response: Some(Response::Rejected(rejected)),
+                        }));
+                    }
+                    12 => {
+                        call.fail(Status::invalid_argument("bad"));
+                        break;
+                    }
+                    13 => {
+                        call.fail(message_too_large());
+                        break;
+                    }
+                    14 => {
+                        call.fail(match rng.below(5) {
+                            0 => lifetime_expired(),
+                            1 => shutting_down(),
+                            2 => Status::unauthenticated("who"),
+                            3 => Status::permission_denied("not you"),
+                            _ => Status::internal("oops"),
+                        });
+                        break;
+                    }
+                    // A clean close.
+                    15 => break,
+                    // Stops reading, and the status never comes.
+                    16 => {
+                        never_ended.push(call.responses.clone());
+                        break;
+                    }
+                    // Answers the oldest message and ends the call on the next.
+                    17 => {
+                        let head = unanswered.pop_front().unwrap();
+                        call.accept(&[head]);
+                        call.fail(Status::invalid_argument("bad"));
+                        break;
+                    }
+                    // Mostly it answers everything so far, so that the session gets somewhere.
+                    _ => {
+                        let all: Vec<u64> = unanswered.drain(..).collect();
+                        call.accept(&all);
+                    }
+                }
+            }
+        }
+        opened
+    }
+
+    /// A chunk with one point for each of one to three channels.
+    fn chunk_of_some(
+        rng: &mut TestRng,
+        schemas: &[Arc<SchemaEntry>],
+        timestamp: i64,
+    ) -> BuiltChunk {
+        let mut picked: Vec<usize> = Vec::new();
+        for _ in 0..1 + rng.below(3) {
+            let candidate = rng.below(schemas.len() as u64) as usize;
+            if !picked.contains(&candidate) {
+                picked.push(candidate);
+            }
+        }
+        let timestamps = [timestamp];
+        let columns: Vec<(&Arc<SchemaEntry>, &[i64])> = picked
+            .iter()
+            .map(|&channel| (&schemas[channel], &timestamps[..]))
+            .collect();
+        double_chunk(&columns)
+    }
+
+    /// Whatever the server does, the session keeps taking chunks, returns once the server
+    /// behaves, resolves every chunk exactly once, and never opens calls in a tight loop.
+    #[tokio::test(start_paused = true)]
+    async fn outlasts_a_server_that_breaks_the_protocol() {
+        const CHUNKS: usize = 200;
+        let mut refused_schemas = 0;
+        let mut errors: HashMap<&'static str, usize> = HashMap::new();
+        for seed in 1..=150u64 {
+            let _seed = NameSeedOnPanic(seed);
+            let mut rng = TestRng::new(seed ^ 0xABCD);
+            let (connector, calls) = ManualConnector::new();
+            let server = tokio::spawn(hostile_server(calls, seed, 40));
+            let window = 1 + rng.below(5) as usize;
+            let opts = WriteStreamOpts::default().with_max_in_flight_messages(window);
+            let backoff = opts.reconnect_backoff_initial;
+            let mut harness = Harness::start(connector, opts);
+            let schemas: Vec<_> = (0..8)
+                .map(|index| doubles(index as SchemaId + 1, &format!("channel-{index}")))
+                .collect();
+            let started = Instant::now();
+            for index in 0..CHUNKS {
+                // `send` fails the test if the session stops taking chunks.
+                harness
+                    .send(chunk_of_some(&mut rng, &schemas, index as i64 + 1))
+                    .await;
+                if rng.chance(0.1) {
+                    tokio::time::sleep(Duration::from_millis(rng.below(40_000))).await;
+                }
+            }
+            // `finish` fails the test if the session does not return, and checks that every
+            // chunk was resolved exactly once.
+            let finished = harness.finish().await;
+            let elapsed = started.elapsed();
+            let opened = tokio::time::timeout(FOREVER, server)
+                .await
+                .expect("the session kept its connector")
+                .unwrap();
+
+            // A call is opened at once only after one that delivered a chunk. Every other one
+            // waits for the backoff, which is never shorter than its initial delay.
+            let waits = (elapsed.as_nanos() / backoff.as_nanos()) as u64;
+            assert!(
+                opened as u64 <= 1 + finished.metrics.messages_acked + waits,
+                "{opened} calls in {elapsed:?} with {} chunks delivered",
+                finished.metrics.messages_acked
+            );
+
+            for dropped in &finished.dropped {
+                let kind = match &dropped.error {
+                    WriteStreamError::Rejected(_) => "rejected",
+                    WriteStreamError::DeclarationRejected(_) => "declaration rejected",
+                    WriteStreamError::PoisonMessage(_) => "poison",
+                    other => panic!("a chunk was dropped for no reason the server gave: {other}"),
+                };
+                *errors.entry(kind).or_default() += 1;
+            }
+            for error in &finished.stream_errors {
+                let kind = match error {
+                    WriteStreamError::Auth(_) => "auth",
+                    WriteStreamError::LivenessTimeout(_) => "liveness",
+                    WriteStreamError::StreamEnded(_) => "ended",
+                    other => panic!("not an error of a stream: {other}"),
+                };
+                *errors.entry(kind).or_default() += 1;
+            }
+            refused_schemas += schemas
+                .iter()
+                .filter(|schema| schema.refusal().is_some())
+                .count();
+        }
+
+        // The runs met every way a chunk is dropped and every way a stream fails.
+        for kind in [
+            "rejected",
+            "declaration rejected",
+            "poison",
+            "auth",
+            "liveness",
+            "ended",
+        ] {
+            assert!(errors.contains_key(kind), "never happened: {kind}");
+        }
+        assert!(refused_schemas > 0);
+    }
+
+    /// The session's task is aborted at a random moment under such a server: every chunk is
+    /// still resolved exactly once.
+    #[tokio::test(start_paused = true)]
+    async fn aborting_under_a_server_that_breaks_the_protocol_resolves_every_chunk() {
+        for seed in 1..=300u64 {
+            let _seed = NameSeedOnPanic(seed);
+            let mut rng = TestRng::new(seed ^ 0x5EED);
+            let (connector, calls) = ManualConnector::new();
+            let server = tokio::spawn(hostile_server(calls, seed, usize::MAX));
+            let window = 1 + rng.below(5) as usize;
+            let opts = WriteStreamOpts::default().with_max_in_flight_messages(window);
+            let mut harness = Harness::start(connector, opts);
+            let schemas: Vec<_> = (0..8)
+                .map(|index| doubles(index as SchemaId + 1, &format!("channel-{index}")))
+                .collect();
+            for index in 0..1 + rng.below(80) {
+                // A full queue takes no chunk, and that is fine here.
+                harness.try_send(chunk_of_some(&mut rng, &schemas, index as i64 + 1));
+                match rng.below(4) {
+                    0 => tokio::task::yield_now().await,
+                    1 => tokio::time::sleep(Duration::from_millis(rng.below(50))).await,
+                    2 => tokio::time::sleep(Duration::from_millis(rng.below(35_000))).await,
+                    _ => {}
+                }
+            }
+            harness.abort().await;
+            harness.resolved();
+            tokio::time::timeout(FOREVER, server)
+                .await
+                .expect("the aborted session kept its connector")
+                .unwrap();
+        }
     }
 
     // -- Soak --------------------------------------------------------------------------------
@@ -2729,6 +3597,7 @@ mod tests {
         dropped_as_rejected: usize,
         dropped_for_a_declaration: usize,
         dropped_as_poison: usize,
+        schemas_refused_for_good: usize,
     }
 
     impl SoakFaults {
@@ -2780,6 +3649,7 @@ mod tests {
                 self.dropped_as_rejected,
                 self.dropped_for_a_declaration,
                 self.dropped_as_poison,
+                self.schemas_refused_for_good,
             ];
             assert!(
                 counts.iter().all(|count| *count > 0),
@@ -2901,6 +3771,36 @@ mod tests {
         }
         assert_eq!(delivered, finished.metrics.messages_acked, "seed {seed}");
         assert!(delivered > 0, "seed {seed}: nothing got through");
+
+        // A schema is refused for good by a declaration of it alone that ended a call with
+        // `INVALID_ARGUMENT`, and by nothing else here: the random rejections carry `INTERNAL`,
+        // which may pass. The server never sees a refused schema declared again.
+        let mut refused = std::collections::HashSet::new();
+        for call in server.calls() {
+            for message in &call.messages {
+                let ReceivedRequest::DeclareSchemas(ids) = &message.request else {
+                    continue;
+                };
+                for id in ids {
+                    assert!(
+                        !refused.contains(id),
+                        "seed {seed}: schema {id} was declared again after it was refused"
+                    );
+                }
+                if let ([id], Outcome::EndedCall(Code::InvalidArgument)) =
+                    (ids.as_slice(), message.outcome)
+                {
+                    refused.insert(*id);
+                }
+            }
+        }
+        let marked: std::collections::HashSet<SchemaId> = schemas
+            .iter()
+            .filter(|schema| schema.refusal().is_some())
+            .map(|schema| schema.id)
+            .collect();
+        assert_eq!(marked, refused, "seed {seed}");
+        faults.schemas_refused_for_good += refused.len();
 
         assert_eq!(server.channels_out_of_order(), vec![], "seed {seed}");
         assert_eq!(
