@@ -129,7 +129,7 @@ impl From<&ProductAgent> for Agent {
     }
 }
 
-fn user_agent(product: &ProductAgent) -> UserAgent {
+pub(crate) fn user_agent(product: &ProductAgent) -> UserAgent {
     let mut user_agent = UserAgent::new(product.into());
     let streaming = ProductAgent::default();
     if *product != streaming {

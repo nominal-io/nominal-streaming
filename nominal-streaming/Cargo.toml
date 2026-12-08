@@ -25,6 +25,8 @@ conjure-object = { workspace = true }
 conjure-runtime-rustls-platform-verifier = { workspace = true }
 crossbeam-channel = { workspace = true }
 futures = { workspace = true }
+hyper-rustls = { workspace = true }
+hyper-util = { workspace = true }
 nominal-api = { workspace = true }
 parking_lot = { workspace = true }
 prost = { workspace = true }

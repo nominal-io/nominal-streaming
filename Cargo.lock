@@ -1617,6 +1617,8 @@ dependencies = [
  "conjure-runtime-rustls-platform-verifier",
  "crossbeam-channel",
  "futures",
+ "hyper-rustls",
+ "hyper-util",
  "nominal-api",
  "parking_lot 0.13.0",
  "prost",
