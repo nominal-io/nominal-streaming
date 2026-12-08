@@ -5,10 +5,40 @@ use std::time::Duration;
 
 use nominal_streaming::client::ProductAgent;
 use nominal_streaming::stream::NominalStreamOpts;
+use nominal_streaming::v2::StreamTransport;
+use nominal_streaming::v2::V2Compression;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 use crate::nominal_dataset_stream::DICT_METRIC_CHANNELS;
+
+fn parse_transport(value: &str) -> PyResult<StreamTransport> {
+    match value {
+        "v1-http" => Ok(StreamTransport::V1Http),
+        "v2-grpc" => Ok(StreamTransport::V2Grpc),
+        other => Err(PyValueError::new_err(format!(
+            "invalid transport {other:?}: expected 'v1-http' or 'v2-grpc'"
+        ))),
+    }
+}
+
+fn format_transport(transport: StreamTransport) -> &'static str {
+    match transport {
+        StreamTransport::V1Http => "v1-http",
+        StreamTransport::V2Grpc => "v2-grpc",
+        _ => "unknown",
+    }
+}
+
+fn parse_v2_compression(value: &str) -> PyResult<V2Compression> {
+    match value {
+        "none" => Ok(V2Compression::None),
+        "gzip" => Ok(V2Compression::Gzip),
+        other => Err(PyValueError::new_err(format!(
+            "invalid v2 compression {other:?}: expected 'none' or 'gzip'"
+        ))),
+    }
+}
 
 // `from_py_object` opts in to the derived `FromPyObject`, which pyo3 0.29 deprecates as an
 // implicit behaviour for `Clone` pyclasses. It is required here: `NominalDatasetStream` takes
@@ -26,7 +56,7 @@ impl fmt::Display for PyNominalStreamOpts {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "NominalStreamOpts(max_points_per_batch={}, max_request_delay_secs{}, max_buffered_requests={}, num_upload_workers={}, num_runtime_workers={}, base_api_url='{}', track_metrics={}, user_agent='{}')",
+            "NominalStreamOpts(max_points_per_batch={}, max_request_delay_secs{}, max_buffered_requests={}, num_upload_workers={}, num_runtime_workers={}, base_api_url='{}', track_metrics={}, user_agent='{}', transport='{}')",
             self.inner.max_points_per_record,
             self.inner.max_request_delay.as_secs_f64(),
             self.inner.max_buffered_requests,
@@ -35,6 +65,7 @@ impl fmt::Display for PyNominalStreamOpts {
             self.inner.base_api_url,
             self.inner.track_metrics,
             self.inner.user_agent,
+            format_transport(self.inner.transport),
         )
     }
 }
@@ -51,7 +82,9 @@ impl PyNominalStreamOpts {
         num_runtime_workers=8,
         base_api_url="https://api.gov.nominal.io/api",
         track_metrics=false,
+        transport="v1-http",
     ))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         max_points_per_batch: usize,
         max_request_delay_secs: f64,
@@ -60,8 +93,10 @@ impl PyNominalStreamOpts {
         num_runtime_workers: usize,
         base_api_url: &str,
         track_metrics: bool,
-    ) -> Self {
-        PyNominalStreamOpts {
+        transport: &str,
+    ) -> PyResult<Self> {
+        let transport = parse_transport(transport)?;
+        Ok(PyNominalStreamOpts {
             inner: NominalStreamOpts::default()
                 .with_max_points_per_record(max_points_per_batch)
                 .with_max_request_delay(Duration::from_secs_f64(max_request_delay_secs))
@@ -69,9 +104,60 @@ impl PyNominalStreamOpts {
                 .with_request_dispatcher_tasks(num_upload_workers)
                 .with_base_api_url(base_api_url)
                 .with_track_metrics(track_metrics)
-                .with_additional_metric_channels(DICT_METRIC_CHANNELS),
+                .with_additional_metric_channels(DICT_METRIC_CHANNELS)
+                .with_transport(transport),
             num_runtime_workers,
-        }
+        })
+    }
+
+    #[getter]
+    fn transport(&self) -> &'static str {
+        format_transport(self.inner.transport)
+    }
+
+    fn with_transport<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        transport: &str,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        slf.inner.transport = parse_transport(transport)?;
+        Ok(slf)
+    }
+
+    fn with_v2_pool_size(mut slf: PyRefMut<'_, Self>, n: usize) -> PyResult<PyRefMut<'_, Self>> {
+        slf.inner.v2_opts.pool_size = n;
+        Ok(slf)
+    }
+
+    fn with_v2_max_in_flight_per_stream(
+        mut slf: PyRefMut<'_, Self>,
+        n: usize,
+    ) -> PyResult<PyRefMut<'_, Self>> {
+        slf.inner.v2_opts.max_in_flight_per_stream = n;
+        Ok(slf)
+    }
+
+    fn with_v2_max_chunk_bytes(
+        mut slf: PyRefMut<'_, Self>,
+        n: usize,
+    ) -> PyResult<PyRefMut<'_, Self>> {
+        slf.inner.v2_opts.max_chunk_bytes = n;
+        Ok(slf)
+    }
+
+    fn with_v2_global_byte_budget(
+        mut slf: PyRefMut<'_, Self>,
+        n: usize,
+    ) -> PyResult<PyRefMut<'_, Self>> {
+        slf.inner.v2_opts.global_byte_budget = n;
+        Ok(slf)
+    }
+
+    fn with_v2_compression<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        compression: &str,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        slf.inner.v2_opts.compression = parse_v2_compression(compression)?;
+        Ok(slf)
     }
 
     #[getter]

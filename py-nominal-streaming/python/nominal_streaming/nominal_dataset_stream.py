@@ -112,6 +112,7 @@ class NominalDatasetStream:
         num_upload_workers: int = 8,
         num_runtime_workers: int = 8,
         track_metrics: bool = False,
+        transport: str = "v1-http",
     ) -> Self:
         """Factory constructor to build a NominalDatasetStream using optional overrides for configuration options
 
@@ -130,6 +131,7 @@ class NominalDatasetStream:
             track_metrics: Emit runtime metric channels; disabled by default.
             num_runtime_workers: Overrides the default number of runtime worker threads
                 NOTE: must be set as high as the number of upload workers.
+            transport: Core transport protocol: ``"v1-http"`` (default) or ``"v2-grpc"``.
 
         """
         opts = PyNominalStreamOpts(
@@ -140,6 +142,7 @@ class NominalDatasetStream:
             num_runtime_workers=num_runtime_workers,
             base_api_url=base_api_url,
             track_metrics=track_metrics,
+            transport=transport,
         )
         return cls(auth_header, opts)
 

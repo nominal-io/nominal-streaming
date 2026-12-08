@@ -43,6 +43,7 @@ class PyNominalStreamOpts:
         num_runtime_workers: int = 8,
         base_api_url: str = "https://api.gov.nominal.io/api",
         track_metrics: bool = False,
+        transport: str = "v1-http",
     ) -> None:
         """Initialize a PyNominalStreamOpts instance.
 
@@ -55,6 +56,43 @@ class PyNominalStreamOpts:
             num_runtime_workers: Number of runtime worker threads for concurrent processing.
             track_metrics: Emit runtime metric channels; disabled by default.
             base_api_url: Base URL of the Nominal API endpoint to stream data to.
+            transport: Core transport protocol: ``"v1-http"`` (default) or ``"v2-grpc"``.
+        """
+
+    @property
+    def transport(self) -> str:
+        """Core transport protocol (``"v1-http"`` or ``"v2-grpc"``)."""
+
+    def with_transport(self, transport: str) -> Self:
+        """Select the Core transport protocol (``"v1-http"`` or ``"v2-grpc"``).
+
+        Args:
+            transport: ``"v1-http"`` (default) or ``"v2-grpc"``.
+
+        Returns:
+            The same configuration instance, updated for fluent chaining.
+
+        Raises:
+            ValueError: If ``transport`` is not ``"v1-http"`` or ``"v2-grpc"``.
+        """
+
+    def with_v2_pool_size(self, n: int) -> Self:
+        """Set the fixed number of concurrent v2 gRPC streams in the pool."""
+
+    def with_v2_max_in_flight_per_stream(self, n: int) -> Self:
+        """Set the maximum number of unacknowledged messages in flight per v2 gRPC stream."""
+
+    def with_v2_max_chunk_bytes(self, n: int) -> Self:
+        """Set the target maximum uncompressed protobuf size per v2 WriteChunk, in bytes."""
+
+    def with_v2_global_byte_budget(self, n: int) -> Self:
+        """Set the global in-memory byte budget for the v2 gRPC transport, in bytes."""
+
+    def with_v2_compression(self, compression: str) -> Self:
+        """Set per-message gRPC compression for v2 (``"none"`` or ``"gzip"``).
+
+        Raises:
+            ValueError: If ``compression`` is not ``"none"`` or ``"gzip"``.
         """
 
     @property

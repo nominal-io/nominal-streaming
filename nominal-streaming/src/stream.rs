@@ -1,4 +1,4 @@
-mod batching;
+pub(crate) mod batching;
 
 use std::collections::HashMap;
 use std::fmt::Debug;
@@ -49,9 +49,14 @@ use crate::consumer::NominalCoreConsumer;
 use crate::consumer::RequestConsumerWithFallback;
 use crate::consumer::WriteRequestConsumer;
 use crate::listener::LoggingListener;
+use crate::listener::NominalStreamListener;
 use crate::types::ChannelDescriptor;
 use crate::types::IntoPoints;
 use crate::types::IntoTimestamp;
+use crate::v2::StreamTransport;
+use crate::v2::V2Backend;
+use crate::v2::V2StreamMetricsSnapshot;
+use crate::v2::V2StreamOpts;
 
 /// Configuration for a [`NominalDatasetStream`].
 ///
@@ -86,6 +91,11 @@ pub struct NominalStreamOpts {
     /// clients they were built with. Build those clients with
     /// [`NominalApiClients::try_from_url`].
     pub user_agent: ProductAgent,
+    /// Core transport protocol. Defaults to [`StreamTransport::V1Http`].
+    pub transport: StreamTransport,
+    /// Options for the channel-writer v2 gRPC `WriteStream` transport when `transport` is
+    /// [`StreamTransport::V2Grpc`].
+    pub v2_opts: V2StreamOpts,
 }
 
 impl Default for NominalStreamOpts {
@@ -99,6 +109,8 @@ impl Default for NominalStreamOpts {
             track_metrics: false,
             additional_metric_channels: Vec::new(),
             user_agent: ProductAgent::default(),
+            transport: StreamTransport::V1Http,
+            v2_opts: V2StreamOpts::default(),
         }
     }
 }
@@ -144,6 +156,16 @@ impl NominalStreamOpts {
 
     pub fn with_user_agent(mut self, user_agent: ProductAgent) -> Self {
         self.user_agent = user_agent;
+        self
+    }
+
+    pub fn with_transport(mut self, transport: StreamTransport) -> Self {
+        self.transport = transport;
+        self
+    }
+
+    pub fn with_v2_opts(mut self, v2_opts: V2StreamOpts) -> Self {
+        self.v2_opts = v2_opts;
         self
     }
 }
@@ -314,6 +336,11 @@ impl NominalDatasetStreamBuilder {
                 "max_points_per_record must be greater than zero",
             ));
         }
+
+        if self.opts.transport == StreamTransport::V2Grpc {
+            return self.try_build_v2();
+        }
+
         if self.opts.request_dispatcher_tasks == 0 {
             return Err(StreamBuildError::Invalid(
                 "request_dispatcher_tasks must be greater than zero",
@@ -341,6 +368,52 @@ impl NominalDatasetStreamBuilder {
                 self.into_stream(DualWriteRequestConsumer::new(core, file))
             }
         })
+    }
+
+    fn try_build_v2(self) -> Result<NominalDatasetStream, StreamBuildError> {
+        let Some((token, dataset_rid, handle)) = self.stream_to_core else {
+            return Err(StreamBuildError::Invalid(
+                "v2-grpc transport requires stream_to_core",
+            ));
+        };
+        if handle.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
+            return Err(StreamBuildError::Invalid(
+                "v2-grpc transport requires a multi-thread tokio runtime",
+            ));
+        }
+        if self.file_fallback.is_some() {
+            return Err(StreamBuildError::Invalid(
+                "file_fallback is not yet supported with v2-grpc transport",
+            ));
+        }
+        if self.stream_to_file.is_some() {
+            return Err(StreamBuildError::Invalid(
+                "stream_to_file is not yet supported with v2-grpc transport",
+            ));
+        }
+        self.opts
+            .v2_opts
+            .validate()
+            .map_err(StreamBuildError::Invalid)?;
+
+        let mut listeners = self.listeners;
+        listeners.push(Arc::new(LoggingListener));
+        let listener: Arc<dyn NominalStreamListener> = Arc::new(listeners);
+
+        let backend = V2Backend::new(
+            &self.opts.base_api_url,
+            &token,
+            &dataset_rid,
+            &self.opts.user_agent,
+            handle,
+            self.opts.v2_opts.clone(),
+            self.opts.max_points_per_record,
+            self.opts.max_request_delay,
+            listener,
+        )
+        .map_err(StreamBuildError::Client)?;
+
+        Ok(NominalDatasetStream::from_v2(backend, self.opts))
     }
 
     fn core_consumer(&self) -> Result<Option<NominalCoreConsumer<BearerToken>>, StreamBuildError> {
@@ -407,14 +480,101 @@ impl NominalDatasetStreamBuilder {
 #[deprecated]
 pub type NominalDatasourceStream = NominalDatasetStream;
 
-pub struct NominalDatasetStream {
-    opts: NominalStreamOpts,
+enum StreamBackend {
+    V1(V1Backend),
+    V2(V2Backend),
+}
+
+struct V1Backend {
     running: Arc<AtomicBool>,
     unflushed_points: Arc<AtomicUsize>,
     primary_buffer: Arc<SeriesBuffer>,
     secondary_buffer: Arc<SeriesBuffer>,
     primary_handle: thread::JoinHandle<()>,
     secondary_handle: thread::JoinHandle<()>,
+}
+
+impl V1Backend {
+    fn when_capacity(&self, new_count: usize, callback: impl FnOnce(SeriesBufferGuard)) {
+        self.unflushed_points
+            .fetch_add(new_count, Ordering::Release);
+
+        if self.primary_buffer.has_capacity(new_count) {
+            debug!("adding {} points to primary buffer", new_count);
+            callback(self.primary_buffer.lock());
+        } else if self.secondary_buffer.has_capacity(new_count) {
+            // primary buffer is definitely full
+            self.primary_handle.thread().unpark();
+            debug!("adding {} points to secondary buffer", new_count);
+            callback(self.secondary_buffer.lock());
+        } else {
+            let buf = if self.primary_buffer < self.secondary_buffer {
+                debug!("waiting for primary buffer to flush to append {new_count} points...");
+                self.primary_handle.thread().unpark();
+                &self.primary_buffer
+            } else {
+                debug!("waiting for secondary buffer to flush to append {new_count} points...");
+                self.secondary_handle.thread().unpark();
+                &self.secondary_buffer
+            };
+
+            buf.on_notify(callback);
+        }
+    }
+
+    fn enqueue_chunk(&self, entries: Vec<(ChannelDescriptor, PointsType)>, new_count: usize) {
+        self.when_capacity(new_count, move |mut sb| {
+            for (channel_descriptor, points) in entries {
+                sb.extend(&channel_descriptor, points)
+            }
+        });
+    }
+
+    fn flush_blocking(&self) {
+        self.primary_handle.thread().unpark();
+        self.secondary_handle.thread().unpark();
+        while self.unflushed_points.load(Ordering::Acquire) > 0 {
+            self.primary_handle.thread().unpark();
+            self.secondary_handle.thread().unpark();
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    async fn flush_async(&self) {
+        self.primary_handle.thread().unpark();
+        self.secondary_handle.thread().unpark();
+        while self.unflushed_points.load(Ordering::Acquire) > 0 {
+            self.primary_handle.thread().unpark();
+            self.secondary_handle.thread().unpark();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+impl Drop for V1Backend {
+    fn drop(&mut self) {
+        debug!("starting drop for NominalDatasetStream");
+        self.running.store(false, Ordering::Release);
+        // Wake sleeping workers to flush pending points and exit.
+        self.primary_handle.thread().unpark();
+        self.secondary_handle.thread().unpark();
+        loop {
+            let count = self.unflushed_points.load(Ordering::Acquire);
+            if count == 0 {
+                break;
+            }
+            debug!(
+                "waiting for all points to be flushed before dropping stream, {count} points remaining",
+            );
+            // todo: reduce this + give up after some maximum timeout is reached
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+pub struct NominalDatasetStream {
+    opts: NominalStreamOpts,
+    backend: StreamBackend,
     /// Records the total time spent processing batches on background threads.
     ///
     /// This field is only available when the `instrument` feature is enabled.
@@ -434,6 +594,17 @@ pub struct NominalDatasetStream {
 impl NominalDatasetStream {
     pub fn builder() -> NominalDatasetStreamBuilder {
         NominalDatasetStreamBuilder::new()
+    }
+
+    fn from_v2(backend: V2Backend, opts: NominalStreamOpts) -> Self {
+        NominalDatasetStream {
+            opts,
+            backend: StreamBackend::V2(backend),
+            #[cfg(feature = "instrument")]
+            batch_processor_ns: Arc::new(AtomicU64::new(0)),
+            #[cfg(feature = "instrument")]
+            dispatcher_ns: Arc::new(AtomicU64::new(0)),
+        }
     }
 
     /// # Panics
@@ -534,16 +705,44 @@ impl NominalDatasetStream {
 
         NominalDatasetStream {
             opts,
-            running,
-            unflushed_points,
-            primary_buffer,
-            secondary_buffer,
-            primary_handle,
-            secondary_handle,
+            backend: StreamBackend::V1(V1Backend {
+                running,
+                unflushed_points,
+                primary_buffer,
+                secondary_buffer,
+                primary_handle,
+                secondary_handle,
+            }),
             #[cfg(feature = "instrument")]
             batch_processor_ns,
             #[cfg(feature = "instrument")]
             dispatcher_ns,
+        }
+    }
+
+    /// Flushes all buffered points and blocks until every point submitted prior to this call has
+    /// been acknowledged (or permanently rejected/dropped on v2, or consumed on v1).
+    pub fn flush(&self) {
+        match &self.backend {
+            StreamBackend::V1(v1) => v1.flush_blocking(),
+            StreamBackend::V2(v2) => v2.flush_blocking(),
+        }
+    }
+
+    /// Async variant of [`Self::flush`], safe to call on single-threaded Tokio runtimes.
+    pub async fn flush_async(&self) {
+        match &self.backend {
+            StreamBackend::V1(v1) => v1.flush_async().await,
+            StreamBackend::V2(v2) => v2.flush_async().await,
+        }
+    }
+
+    /// Returns a point-in-time snapshot of v2 gRPC transport metrics, or `None` when running on
+    /// the v1 HTTP/file transport.
+    pub fn v2_metrics(&self) -> Option<V2StreamMetricsSnapshot> {
+        match &self.backend {
+            StreamBackend::V1(_) => None,
+            StreamBackend::V2(v2) => Some(v2.metrics_snapshot()),
         }
     }
 
@@ -599,15 +798,21 @@ impl NominalDatasetStream {
     }
 
     pub fn enqueue(&self, channel_descriptor: &ChannelDescriptor, new_points: impl IntoPoints) {
-        let new_points = new_points.into_points();
-        let new_count = points_len(&new_points);
+        match &self.backend {
+            StreamBackend::V1(v1) => {
+                let new_points = new_points.into_points();
+                let new_count = points_len(&new_points);
 
-        self.when_capacity(new_count, |mut sb| {
-            sb.extend(channel_descriptor, new_points)
-        });
+                v1.when_capacity(new_count, |mut sb| {
+                    sb.extend(channel_descriptor, new_points)
+                });
+            }
+            StreamBackend::V2(v2) => v2.enqueue(channel_descriptor, new_points),
+        }
     }
 
-    /// Enqueues points for many channels, blocking while both buffers are full.
+    /// Enqueues points for many channels, blocking while buffers (v1) or the byte budget (v2)
+    /// are full.
     ///
     /// This reserves capacity and takes the buffer lock once per batch, where the equivalent run of
     /// [`enqueue`](Self::enqueue) calls would do both once per channel. For a wide record --
@@ -619,67 +824,37 @@ impl NominalDatasetStream {
     /// requests to the configured limit. Fitting buffered records are sent unchanged. Concurrent
     /// producers can overfill a buffer, in which case even a fitting batch may span requests.
     pub fn enqueue_many(&self, entries: Vec<(ChannelDescriptor, PointsType)>) {
-        let total: usize = entries.iter().map(|(_, points)| points_len(points)).sum();
+        match &self.backend {
+            StreamBackend::V1(v1) => {
+                let total: usize = entries.iter().map(|(_, points)| points_len(points)).sum();
 
-        if total <= self.opts.max_points_per_record {
-            self.enqueue_chunk(entries, total);
-            return;
-        }
+                if total <= self.opts.max_points_per_record {
+                    v1.enqueue_chunk(entries, total);
+                    return;
+                }
 
-        let mut chunk: Vec<(ChannelDescriptor, PointsType)> = Vec::new();
-        let mut chunk_count = 0;
+                let mut chunk: Vec<(ChannelDescriptor, PointsType)> = Vec::new();
+                let mut chunk_count = 0;
 
-        for (channel_descriptor, points) in entries {
-            let count = points_len(&points);
+                for (channel_descriptor, points) in entries {
+                    let count = points_len(&points);
 
-            if chunk_count > 0 && chunk_count + count > self.opts.max_points_per_record {
-                self.enqueue_chunk(std::mem::take(&mut chunk), chunk_count);
-                chunk_count = 0;
+                    if chunk_count > 0 && chunk_count + count > self.opts.max_points_per_record {
+                        v1.enqueue_chunk(std::mem::take(&mut chunk), chunk_count);
+                        chunk_count = 0;
+                    }
+
+                    // A single entry over the limit still goes through whole: the buffer admits an oversized
+                    // batch into an empty buffer. The background processor splits output requests.
+                    chunk_count += count;
+                    chunk.push((channel_descriptor, points));
+                }
+
+                if !chunk.is_empty() {
+                    v1.enqueue_chunk(chunk, chunk_count);
+                }
             }
-
-            // A single entry over the limit still goes through whole: the buffer admits an oversized
-            // batch into an empty buffer. The background processor splits output requests.
-            chunk_count += count;
-            chunk.push((channel_descriptor, points));
-        }
-
-        if !chunk.is_empty() {
-            self.enqueue_chunk(chunk, chunk_count);
-        }
-    }
-
-    fn enqueue_chunk(&self, entries: Vec<(ChannelDescriptor, PointsType)>, new_count: usize) {
-        self.when_capacity(new_count, move |mut sb| {
-            for (channel_descriptor, points) in entries {
-                sb.extend(&channel_descriptor, points)
-            }
-        });
-    }
-
-    fn when_capacity(&self, new_count: usize, callback: impl FnOnce(SeriesBufferGuard)) {
-        self.unflushed_points
-            .fetch_add(new_count, Ordering::Release);
-
-        if self.primary_buffer.has_capacity(new_count) {
-            debug!("adding {} points to primary buffer", new_count);
-            callback(self.primary_buffer.lock());
-        } else if self.secondary_buffer.has_capacity(new_count) {
-            // primary buffer is definitely full
-            self.primary_handle.thread().unpark();
-            debug!("adding {} points to secondary buffer", new_count);
-            callback(self.secondary_buffer.lock());
-        } else {
-            let buf = if self.primary_buffer < self.secondary_buffer {
-                debug!("waiting for primary buffer to flush to append {new_count} points...");
-                self.primary_handle.thread().unpark();
-                &self.primary_buffer
-            } else {
-                debug!("waiting for secondary buffer to flush to append {new_count} points...");
-                self.secondary_handle.thread().unpark();
-                &self.secondary_buffer
-            };
-
-            buf.on_notify(callback);
+            StreamBackend::V2(v2) => v2.enqueue_many(entries),
         }
     }
 }
@@ -734,11 +909,9 @@ where
             self.channel,
             self.unflushed.len()
         );
-        self.stream.when_capacity(self.unflushed.len(), |mut buf| {
-            let to_flush = std::mem::take(&mut self.unflushed);
-            buf.extend(&self.channel, to_flush);
-            self.last_flushed_at = Instant::now();
-        })
+        let to_flush = std::mem::take(&mut self.unflushed);
+        self.stream.enqueue(&self.channel, to_flush);
+        self.last_flushed_at = Instant::now();
     }
 }
 
@@ -1167,27 +1340,6 @@ fn batch_processor(
         }
     }
     debug!("batch processor thread exiting");
-}
-
-impl Drop for NominalDatasetStream {
-    fn drop(&mut self) {
-        debug!("starting drop for NominalDatasetStream");
-        self.running.store(false, Ordering::Release);
-        // Wake sleeping workers to flush pending points and exit.
-        self.primary_handle.thread().unpark();
-        self.secondary_handle.thread().unpark();
-        loop {
-            let count = self.unflushed_points.load(Ordering::Acquire);
-            if count == 0 {
-                break;
-            }
-            debug!(
-                "waiting for all points to be flushed before dropping stream, {count} points remaining",
-            );
-            // todo: reduce this + give up after some maximum timeout is reached
-            thread::sleep(Duration::from_millis(50));
-        }
-    }
 }
 
 fn request_dispatcher<C: WriteRequestConsumer + 'static>(
