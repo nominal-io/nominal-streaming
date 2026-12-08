@@ -52,6 +52,9 @@ use crate::listener::LoggingListener;
 use crate::types::ChannelDescriptor;
 use crate::types::IntoPoints;
 use crate::types::IntoTimestamp;
+use crate::write_stream::Transport;
+use crate::write_stream::WriteStreamMetricsSnapshot;
+use crate::write_stream::WriteStreamOpts;
 
 /// Configuration for a [`NominalDatasetStream`].
 ///
@@ -86,6 +89,14 @@ pub struct NominalStreamOpts {
     /// clients they were built with. Build those clients with
     /// [`NominalApiClients::try_from_url`].
     pub user_agent: ProductAgent,
+    /// The transport of the Core path. Defaults to [`Transport::V1Http`].
+    ///
+    /// With [`Transport::V2Grpc`], `max_buffered_requests` and `request_dispatcher_tasks` are
+    /// not used: [`WriteStreamOpts`] sizes the stream pool instead. File fallback and
+    /// `stream_to_file` can't be combined with it yet.
+    pub transport: Transport,
+    /// Options for [`Transport::V2Grpc`]. Ignored by the v1 transport.
+    pub write_stream: WriteStreamOpts,
 }
 
 impl Default for NominalStreamOpts {
@@ -99,6 +110,8 @@ impl Default for NominalStreamOpts {
             track_metrics: false,
             additional_metric_channels: Vec::new(),
             user_agent: ProductAgent::default(),
+            transport: Transport::default(),
+            write_stream: WriteStreamOpts::default(),
         }
     }
 }
@@ -144,6 +157,16 @@ impl NominalStreamOpts {
 
     pub fn with_user_agent(mut self, user_agent: ProductAgent) -> Self {
         self.user_agent = user_agent;
+        self
+    }
+
+    pub fn with_transport(mut self, transport: Transport) -> Self {
+        self.transport = transport;
+        self
+    }
+
+    pub fn with_write_stream_opts(mut self, write_stream: WriteStreamOpts) -> Self {
+        self.write_stream = write_stream;
         self
     }
 }
@@ -545,6 +568,12 @@ impl NominalDatasetStream {
             #[cfg(feature = "instrument")]
             dispatcher_ns,
         }
+    }
+
+    /// Counters of the v2 gRPC transport, or `None` when the stream uses another transport.
+    pub fn write_stream_metrics(&self) -> Option<WriteStreamMetricsSnapshot> {
+        // STUB: filled in with the stream pool integration.
+        None
     }
 
     pub fn double_writer(&self, channel_descriptor: ChannelDescriptor) -> NominalDoubleWriter<'_> {

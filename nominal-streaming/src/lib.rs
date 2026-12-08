@@ -191,6 +191,7 @@ mod simulated_consumer;
 pub mod stream;
 pub mod types;
 pub mod upload;
+pub mod write_stream;
 
 pub use nominal_api as api;
 
@@ -237,6 +238,8 @@ pub mod prelude {
     pub use crate::types::AuthProvider;
     pub use crate::types::ChannelDescriptor;
     pub use crate::types::IntoTimestamp;
+    pub use crate::write_stream::Transport;
+    pub use crate::write_stream::WriteStreamOpts;
 }
 
 #[cfg(test)]

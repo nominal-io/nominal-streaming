@@ -57,6 +57,7 @@ where
             track_metrics: false,
             additional_metric_channels: Vec::new(),
             user_agent: Default::default(),
+            ..Default::default()
         },
     )
 }
@@ -664,6 +665,7 @@ fn simulated_network_all_requests_timeout_falls_back_under_backpressure() {
             track_metrics: false,
             additional_metric_channels: Vec::new(),
             user_agent: Default::default(),
+            ..Default::default()
         },
     );
 

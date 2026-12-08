@@ -1609,6 +1609,7 @@ version = "0.12.1"
 dependencies = [
  "apache-avro",
  "async-channel",
+ "bytes",
  "chrono",
  "conjure-error",
  "conjure-http",
@@ -1626,6 +1627,7 @@ dependencies = [
  "test-log",
  "thiserror 2.0.21",
  "tokio",
+ "tonic",
  "tracing",
  "tracing-subscriber",
  "url",
@@ -2983,6 +2985,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "bytes",
+ "flate2",
  "h2",
  "http",
  "http-body",

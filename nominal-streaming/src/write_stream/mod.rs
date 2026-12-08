@@ -1,0 +1,532 @@
+//! The async Core path on the channel-writer v2 `WriteStream` gRPC API.
+//!
+//! Select it with [`NominalStreamOpts::with_transport`](crate::stream::NominalStreamOpts::with_transport)
+//! and [`Transport::V2Grpc`]. The v1 HTTP path is unchanged and stays the default.
+//!
+//! ```text
+//! writers → series buffers ─→ chunk builder (columnar ChannelData, ≤50k values per column, byte cap)
+//!                                  │
+//!                                  ▼
+//!                             stream pool (fixed K streams, one tonic Channel)
+//!                                  ├─ stream i: one owner task
+//!                                  │     unacknowledged FIFO: sequence number → encoded chunk (for replay)
+//!                                  │     schemas declared on this stream
+//!                                  └─ ...
+//! backpressure: push() blocks when the global in-flight byte budget is full
+//! ```
+//!
+//! This is a first pass. It has a fixed number of streams, one pool per
+//! [`NominalDatasetStream`](crate::stream::NominalDatasetStream), no file fallback, a static
+//! token, and dropping the stream waits for every message to be acknowledged.
+//!
+//! # Module map
+//!
+//! | Module | Owns |
+//! | --- | --- |
+//! | `schema` | Schema keys, schema ids, pinning a key to a stream, the per-stream schema budget |
+//! | `chunk` | Building encoded `WriteChunk`s from buffered points, client-side limit checks |
+//! | `session` | The owner task of one stream: window, acks, declarations, reconnect and replay |
+//! | `transport` | The tonic channel: TLS, endpoint, bearer token, the raw-bytes codec |
+//! | `pool` | K sessions, routing chunks to their stream, the global byte budget |
+//! | `accounting` | What happens to points when they leave the pipeline |
+//! | `metrics` | Counters and the ack-latency histogram |
+
+// The modules below are filled in by separate changes; the contract in this file is what they
+// share. Remove once every item is used.
+#![allow(dead_code)]
+
+mod accounting;
+mod budget;
+mod chunk;
+mod metrics;
+mod pool;
+mod schema;
+mod session;
+#[cfg(test)]
+mod testing;
+mod transport;
+
+use std::fmt;
+use std::pin::Pin;
+use std::str::FromStr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::BufMut;
+use bytes::Bytes;
+use futures::Stream;
+pub use metrics::WriteStreamMetricsSnapshot;
+use nominal_api::tonic::nominal::channel_writer::v2::ChannelType;
+use nominal_api::tonic::nominal::channel_writer::v2::Schema;
+use nominal_api::tonic::nominal::channel_writer::v2::WriteStreamResponse;
+use prost::encoding::encode_key;
+use prost::encoding::encode_varint;
+use prost::encoding::encoded_len_varint;
+use prost::encoding::key_len;
+use prost::encoding::WireType;
+
+use crate::types::ChannelDescriptor;
+
+/// The transport the Core path of a
+/// [`NominalDatasetStream`](crate::stream::NominalDatasetStream) uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+#[non_exhaustive]
+pub enum Transport {
+    /// HTTP POSTs to `/storage/writer/v1/nominal/{rid}`. Works wherever HTTPS does.
+    #[default]
+    V1Http,
+    /// The channel-writer v2 `WriteStream` bidirectional gRPC stream. Needs gRPC (HTTP/2) to
+    /// reach the API host. File fallback and `stream_to_file` are not supported with it yet.
+    V2Grpc,
+}
+
+impl Transport {
+    /// The name used in configuration: `v1-http` or `v2-grpc`.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Transport::V1Http => "v1-http",
+            Transport::V2Grpc => "v2-grpc",
+        }
+    }
+}
+
+impl fmt::Display for Transport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The error for a transport name that is neither `v1-http` nor `v2-grpc`.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("unknown transport {0:?}, expected \"v1-http\" or \"v2-grpc\"")]
+pub struct UnknownTransport(pub String);
+
+impl FromStr for Transport {
+    type Err = UnknownTransport;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "v1-http" => Ok(Transport::V1Http),
+            "v2-grpc" => Ok(Transport::V2Grpc),
+            other => Err(UnknownTransport(other.to_string())),
+        }
+    }
+}
+
+/// Per-message compression on the v2 gRPC transport.
+///
+/// channel-writer's gRPC server accepts gzip and identity. The 50 MiB message cap applies to the
+/// uncompressed message, so compression saves wire bytes and never fits more points in a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+#[non_exhaustive]
+pub enum WriteStreamCompression {
+    #[default]
+    None,
+    Gzip,
+}
+
+/// Options for the v2 gRPC transport. They have no effect on [`Transport::V1Http`].
+///
+/// Construct with [`WriteStreamOpts::default`] and customise with the `with_*` methods.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct WriteStreamOpts {
+    /// Number of `WriteStream` calls kept open (K). The server writes one message at a time per
+    /// stream, so throughput scales with this. Each open stream counts as an in-flight request
+    /// on the server for its whole life, so keep it modest. Must be greater than zero.
+    pub streams: usize,
+    /// Messages sent but not yet answered, per stream (W). Two or more hides the round trip.
+    /// Must be greater than zero.
+    pub max_in_flight_messages: usize,
+    /// Target size of one encoded `WriteChunk`, in bytes. A chunk is closed once it reaches this
+    /// size. Kept well below the server's 50 MiB cap: the server acks a message only after
+    /// writing all of it, so large messages add latency and make replay expensive.
+    pub target_chunk_bytes: usize,
+    /// Global budget for encoded chunks that are queued, in flight or waiting for replay, in
+    /// bytes. `push()` blocks once it is full.
+    pub max_in_flight_bytes: usize,
+    /// How long the oldest unanswered message may wait before its stream is treated as dead,
+    /// cancelled and replayed on a new one.
+    pub liveness_timeout: Duration,
+    /// First delay before reconnecting after a failed stream. Doubles up to
+    /// `reconnect_backoff_max`. A stream that ends after making progress reconnects immediately.
+    pub reconnect_backoff_initial: Duration,
+    pub reconnect_backoff_max: Duration,
+    /// Timeout for establishing the connection.
+    pub connect_timeout: Duration,
+    pub compression: WriteStreamCompression,
+}
+
+impl Default for WriteStreamOpts {
+    fn default() -> Self {
+        Self {
+            streams: 4,
+            max_in_flight_messages: 4,
+            target_chunk_bytes: 1024 * 1024,
+            max_in_flight_bytes: 64 * 1024 * 1024,
+            liveness_timeout: Duration::from_secs(30),
+            reconnect_backoff_initial: Duration::from_millis(100),
+            reconnect_backoff_max: Duration::from_secs(10),
+            connect_timeout: Duration::from_secs(5),
+            compression: WriteStreamCompression::None,
+        }
+    }
+}
+
+impl WriteStreamOpts {
+    pub fn with_streams(mut self, streams: usize) -> Self {
+        self.streams = streams;
+        self
+    }
+
+    pub fn with_max_in_flight_messages(mut self, max_in_flight_messages: usize) -> Self {
+        self.max_in_flight_messages = max_in_flight_messages;
+        self
+    }
+
+    pub fn with_target_chunk_bytes(mut self, target_chunk_bytes: usize) -> Self {
+        self.target_chunk_bytes = target_chunk_bytes;
+        self
+    }
+
+    pub fn with_max_in_flight_bytes(mut self, max_in_flight_bytes: usize) -> Self {
+        self.max_in_flight_bytes = max_in_flight_bytes;
+        self
+    }
+
+    pub fn with_liveness_timeout(mut self, liveness_timeout: Duration) -> Self {
+        self.liveness_timeout = liveness_timeout;
+        self
+    }
+
+    pub fn with_reconnect_backoff(mut self, initial: Duration, max: Duration) -> Self {
+        self.reconnect_backoff_initial = initial;
+        self.reconnect_backoff_max = max;
+        self
+    }
+
+    pub fn with_connect_timeout(mut self, connect_timeout: Duration) -> Self {
+        self.connect_timeout = connect_timeout;
+        self
+    }
+
+    pub fn with_compression(mut self, compression: WriteStreamCompression) -> Self {
+        self.compression = compression;
+        self
+    }
+
+    /// Returns what is wrong with these options, if anything.
+    pub(crate) fn validate(&self) -> Result<(), &'static str> {
+        if self.streams == 0 {
+            return Err("write_stream.streams must be greater than zero");
+        }
+        if self.max_in_flight_messages == 0 {
+            return Err("write_stream.max_in_flight_messages must be greater than zero");
+        }
+        if self.target_chunk_bytes == 0 {
+            return Err("write_stream.target_chunk_bytes must be greater than zero");
+        }
+        if self.target_chunk_bytes > MAX_MESSAGE_BYTES {
+            return Err("write_stream.target_chunk_bytes must not exceed the 50 MiB message cap");
+        }
+        if self.max_in_flight_bytes == 0 {
+            return Err("write_stream.max_in_flight_bytes must be greater than zero");
+        }
+        Ok(())
+    }
+}
+
+/// Why the v2 transport dropped points or lost a stream.
+///
+/// Reported to listeners through
+/// [`NominalStreamListener::on_write_stream_event`](crate::listener::NominalStreamListener::on_write_stream_event).
+/// Server statuses are carried as text (`"CODE: message"`).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum WriteStreamError {
+    /// A value can't be sent because it exceeds a channel-writer limit. Found on the client,
+    /// before sending.
+    #[error("value exceeds a channel-writer limit: {0}")]
+    LimitExceeded(String),
+    /// A new channel would push its stream over the per-stream schema budget (1000 schemas or
+    /// 8 MiB of schema data). Raise [`WriteStreamOpts::streams`].
+    #[error(
+        "stream {stream_index} has no room for another schema ({schemas} schemas, \
+         {schema_bytes} bytes); raise the number of streams"
+    )]
+    SchemaBudgetExhausted {
+        stream_index: usize,
+        schemas: usize,
+        schema_bytes: usize,
+    },
+    /// The server answered a chunk with `Rejected`. The whole chunk is dropped.
+    #[error("the server rejected a chunk: {0}")]
+    Rejected(String),
+    /// The server answered a schema declaration with `Rejected`. Chunks that need those schemas
+    /// are dropped.
+    #[error("the server rejected a schema declaration: {0}")]
+    DeclarationRejected(String),
+    /// The stream ended on a message the server will never accept (failed validation, or over
+    /// the size limit). That message is dropped and not replayed.
+    #[error("the stream ended on a message the server can't accept, so it was dropped: {0}")]
+    PoisonMessage(String),
+    /// The server refused the token. The stream reconnects with backoff.
+    #[error("authentication failed: {0}")]
+    Auth(String),
+    /// The stream ended (lifetime expiry, server drain, transport error). The client reconnects
+    /// and replays what was not acknowledged.
+    #[error("the stream ended: {0}")]
+    StreamEnded(String),
+    /// No answer for the oldest unacknowledged message within the liveness timeout.
+    #[error("no response within {0:?}; the stream is treated as dead")]
+    LivenessTimeout(Duration),
+}
+
+// ---------------------------------------------------------------------------------------------
+// Server limits. Sources: the proto's buf.validate rules (bundled with nominal-api-proto under
+// definitions/protos/nominal/protos/channel_writer/v2/nominal_channel_writer.proto) and
+// channel-writer's SchemaRegistry.
+// ---------------------------------------------------------------------------------------------
+
+/// The server's cap on one decompressed gRPC message.
+pub(crate) const MAX_MESSAGE_BYTES: usize = 50 * 1024 * 1024;
+/// Values per column in one `ChannelData`.
+pub(crate) const MAX_VALUES_PER_COLUMN: usize = 50_000;
+/// `ChannelData` entries per `WriteChunk`.
+pub(crate) const MAX_CHANNELS_PER_CHUNK: usize = 10_000;
+/// `Schema` entries per `DeclareSchemas`.
+pub(crate) const MAX_SCHEMAS_PER_DECLARE: usize = 100;
+/// Schemas one stream may declare over its life. There is no undeclare.
+pub(crate) const MAX_SCHEMAS_PER_STREAM: usize = 1000;
+/// Encoded schema bytes one stream may declare over its life.
+pub(crate) const MAX_SCHEMA_BYTES_PER_STREAM: usize = 8 * 1024 * 1024;
+
+// ---------------------------------------------------------------------------------------------
+// Contract between the chunk builder, the pool and the sessions.
+// ---------------------------------------------------------------------------------------------
+
+pub(crate) type SchemaId = u32;
+
+/// What identifies a schema: channel name, tags and type. The unit is not part of the key.
+///
+/// A channel pushed with a second type gets a second schema, not a type mismatch.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct SchemaKey {
+    pub descriptor: ChannelDescriptor,
+    pub channel_type: ChannelType,
+}
+
+/// A schema registered on the client. Its id is unique within the pool, and it is pinned to one
+/// stream for the life of the pool, so a channel's data arrives in order.
+#[derive(Debug)]
+pub(crate) struct SchemaEntry {
+    pub id: SchemaId,
+    pub key: SchemaKey,
+    /// The stream this schema is pinned to, in `0..streams`.
+    pub stream_index: usize,
+    /// The declaration to send. `schema_id`, `dataset_rid`, `channel`, `tags` and `type` are
+    /// set; `unit` and `session_name` are left unset in this pass.
+    pub proto: Schema,
+    /// `proto.encoded_len()`, counted against the stream's schema byte budget.
+    pub encoded_len: usize,
+}
+
+/// One `ChannelData` of a built chunk.
+#[derive(Debug, Clone)]
+pub(crate) struct ChunkChannel {
+    pub schema: Arc<SchemaEntry>,
+    pub points: usize,
+}
+
+/// One `WriteChunk`, encoded once on the builder's thread. All of its channels are pinned to
+/// `stream_index` and belong to one dataset. No schema id appears twice.
+#[derive(Debug, Clone)]
+pub(crate) struct BuiltChunk {
+    pub stream_index: usize,
+    /// The prost-encoded `WriteChunk`. Cloning is a reference-count bump, so replay is free.
+    pub encoded: Bytes,
+    /// One entry per `ChannelData`, in the chunk's order.
+    pub channels: Vec<ChunkChannel>,
+    /// Total points in the chunk: the sum of `channels[..].points`.
+    pub points: usize,
+}
+
+impl BuiltChunk {
+    /// Bytes this chunk holds of the global byte budget.
+    pub fn budget_bytes(&self) -> usize {
+        self.encoded.len()
+    }
+
+    /// Point counts per channel, for reporting a dropped chunk.
+    pub fn channel_points(&self) -> Vec<(ChannelDescriptor, usize)> {
+        self.channels
+            .iter()
+            .map(|c| (c.schema.key.descriptor.clone(), c.points))
+            .collect()
+    }
+}
+
+/// The payload of a `WriteStreamRequest`, already encoded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OutboundBody {
+    /// A prost-encoded `DeclareSchemas`.
+    DeclareSchemas(Bytes),
+    /// A prost-encoded `WriteChunk`.
+    Chunk(Bytes),
+}
+
+/// A `WriteStreamRequest` whose payload was encoded ahead of time.
+///
+/// The transport writes it to the wire with [`OutboundMessage::encode`] instead of building and
+/// encoding a `WriteStreamRequest`, so a chunk is encoded once however often it is replayed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OutboundMessage {
+    pub sequence_number: u64,
+    pub body: OutboundBody,
+}
+
+const SEQUENCE_NUMBER_TAG: u32 = 1;
+const DECLARE_SCHEMAS_TAG: u32 = 2;
+const CHUNK_TAG: u32 = 3;
+
+impl OutboundMessage {
+    fn body_parts(&self) -> (u32, &Bytes) {
+        match &self.body {
+            OutboundBody::DeclareSchemas(bytes) => (DECLARE_SCHEMAS_TAG, bytes),
+            OutboundBody::Chunk(bytes) => (CHUNK_TAG, bytes),
+        }
+    }
+
+    /// The length of the encoded `WriteStreamRequest`.
+    pub fn encoded_len(&self) -> usize {
+        let (tag, bytes) = self.body_parts();
+        let sequence_number = if self.sequence_number == 0 {
+            0
+        } else {
+            key_len(SEQUENCE_NUMBER_TAG) + encoded_len_varint(self.sequence_number)
+        };
+        sequence_number + key_len(tag) + encoded_len_varint(bytes.len() as u64) + bytes.len()
+    }
+
+    /// Writes the bytes of the equivalent `WriteStreamRequest`.
+    pub fn encode(&self, buf: &mut impl BufMut) {
+        let (tag, bytes) = self.body_parts();
+        if self.sequence_number != 0 {
+            encode_key(SEQUENCE_NUMBER_TAG, WireType::Varint, buf);
+            encode_varint(self.sequence_number, buf);
+        }
+        encode_key(tag, WireType::LengthDelimited, buf);
+        encode_varint(bytes.len() as u64, buf);
+        buf.put_slice(bytes);
+    }
+}
+
+/// The responses of one `WriteStream` call.
+///
+/// It yields `Ok` for each response. It ends with `None` after a clean close, or with one
+/// `Err(status)` when the call fails, including when the connection can't be made at all.
+pub(crate) type ResponseStream =
+    Pin<Box<dyn Stream<Item = Result<WriteStreamResponse, tonic::Status>> + Send + 'static>>;
+
+/// Opens `WriteStream` calls. Implemented by the tonic transport and by the in-memory test
+/// server.
+pub(crate) trait StreamConnector: Send + Sync + 'static {
+    /// Opens one call. It returns at once and connects in the background.
+    ///
+    /// Messages received on `requests` are written to the call in order. Dropping the sender
+    /// half-closes the call. Dropping the returned stream cancels it.
+    ///
+    /// The server sends response headers only with its first response, so the caller must be
+    /// able to send before it has seen anything from the returned stream.
+    fn open(&self, requests: tokio::sync::mpsc::Receiver<OutboundMessage>) -> ResponseStream;
+}
+
+pub(crate) use accounting::Accounting;
+pub(crate) use budget::ByteBudget;
+pub(crate) use metrics::WriteStreamMetrics;
+
+#[cfg(test)]
+mod contract_tests {
+    use nominal_api::tonic::nominal::channel_writer::v2::write_stream_request::Request;
+    use nominal_api::tonic::nominal::channel_writer::v2::ChannelData;
+    use nominal_api::tonic::nominal::channel_writer::v2::DeclareSchemas;
+    use nominal_api::tonic::nominal::channel_writer::v2::WriteChunk;
+    use nominal_api::tonic::nominal::channel_writer::v2::WriteStreamRequest;
+    use prost::Message;
+
+    use super::*;
+
+    #[test]
+    fn transport_names_round_trip() {
+        for transport in [Transport::V1Http, Transport::V2Grpc] {
+            assert_eq!(transport.as_str().parse::<Transport>(), Ok(transport));
+        }
+        assert!("grpc".parse::<Transport>().is_err());
+        assert_eq!(Transport::default(), Transport::V1Http);
+    }
+
+    #[test]
+    fn default_opts_are_valid() {
+        assert_eq!(WriteStreamOpts::default().validate(), Ok(()));
+        assert!(WriteStreamOpts::default()
+            .with_streams(0)
+            .validate()
+            .is_err());
+    }
+
+    #[test]
+    fn outbound_chunk_encodes_as_write_stream_request() {
+        let chunk = WriteChunk {
+            channels: vec![ChannelData {
+                schema_id: 7,
+                data: None,
+            }],
+        };
+        let message = OutboundMessage {
+            sequence_number: 300,
+            body: OutboundBody::Chunk(Bytes::from(chunk.encode_to_vec())),
+        };
+        let mut buf = Vec::new();
+        message.encode(&mut buf);
+        assert_eq!(buf.len(), message.encoded_len());
+
+        let expected = WriteStreamRequest {
+            sequence_number: 300,
+            request: Some(Request::Chunk(chunk)),
+        };
+        assert_eq!(
+            WriteStreamRequest::decode(buf.as_slice()).unwrap(),
+            expected
+        );
+        assert_eq!(buf, expected.encode_to_vec());
+    }
+
+    #[test]
+    fn outbound_declaration_encodes_as_write_stream_request() {
+        let declare = DeclareSchemas {
+            schemas: vec![Schema {
+                schema_id: 1,
+                dataset_rid: "ri.catalog.main.dataset.1".to_string(),
+                channel: "a".to_string(),
+                r#type: ChannelType::Double as i32,
+                ..Default::default()
+            }],
+        };
+        let message = OutboundMessage {
+            sequence_number: 1,
+            body: OutboundBody::DeclareSchemas(Bytes::from(declare.encode_to_vec())),
+        };
+        let mut buf = Vec::new();
+        message.encode(&mut buf);
+        assert_eq!(buf.len(), message.encoded_len());
+
+        let expected = WriteStreamRequest {
+            sequence_number: 1,
+            request: Some(Request::DeclareSchemas(declare)),
+        };
+        assert_eq!(
+            WriteStreamRequest::decode(buf.as_slice()).unwrap(),
+            expected
+        );
+    }
+}
