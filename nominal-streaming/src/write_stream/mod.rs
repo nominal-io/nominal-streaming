@@ -38,6 +38,7 @@
 mod accounting;
 mod budget;
 mod chunk;
+mod limits;
 mod metrics;
 mod pool;
 mod schema;
