@@ -71,9 +71,10 @@ argument of `NominalDatasetStream.create`) picks how points are sent to Nominal 
 
 - `"v1-http"` (default) sends HTTP requests, and works wherever HTTPS does.
 - `"v2-grpc"` is experimental. It uses the channel-writer v2 `WriteStream` gRPC API, so it
-  needs gRPC (HTTP/2) reachability to the API host. It cannot be combined with a file
-  fallback (`with_file_fallback`) or file output (`to_file`) yet: `open()` raises a
-  `RuntimeError` for a stream configured with either.
+  needs gRPC (HTTP/2) reachability to the API host. The stream must send to Nominal Core
+  alone: it needs `with_core_consumer`, and cannot be combined with a file fallback
+  (`with_file_fallback`) or file output (`to_file`) yet. `open()` raises a `RuntimeError`
+  for a stream configured with either, and creates no file.
 
 ```python
 opts = PyNominalStreamOpts(transport="v2-grpc")
@@ -81,6 +82,10 @@ stream = NominalDatasetStream("<api key>", opts).with_core_consumer("<dataset ri
 ```
 
 Any other name raises a `ValueError`.
+
+With `"v2-grpc"`, closing the stream waits until Nominal Core has acknowledged everything
+written, with no time limit and no file to fall back to. While points are unacknowledged,
+`close()` blocks for as long as Core stays unreachable, and Ctrl+C does not interrupt it.
 
 ## NumPy batches
 

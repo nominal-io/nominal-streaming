@@ -279,9 +279,14 @@ class PyNominalStreamOpts:
         `"v1-http"`, the default, sends HTTP requests and works wherever HTTPS does.
 
         `"v2-grpc"` is experimental. It uses the channel-writer v2 `WriteStream` gRPC API,
-        so it needs gRPC (HTTP/2) reachability to the API host. It cannot be combined with
-        a file fallback (`with_file_fallback`) or file output (`to_file`) yet: a stream
-        configured with either fails at `open()`.
+        so it needs gRPC (HTTP/2) reachability to the API host. The stream must send to
+        Nominal alone: it needs `with_core_consumer`, and cannot be combined with a file
+        fallback (`with_file_fallback`) or file output (`to_file`) yet. A stream configured
+        with either fails at `open()`, before any file is created.
+
+        Closing a `"v2-grpc"` stream waits until Nominal has acknowledged everything
+        written, with no time limit: while points are unacknowledged, it blocks for as
+        long as Nominal is unreachable.
 
         Args:
             name: `"v1-http"` or `"v2-grpc"`.
