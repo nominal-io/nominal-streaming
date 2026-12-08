@@ -444,6 +444,8 @@ pub(crate) trait StreamConnector: Send + Sync + 'static {
 pub(crate) use accounting::Accounting;
 pub(crate) use budget::ByteBudget;
 pub(crate) use metrics::WriteStreamMetrics;
+pub(crate) use pool::WriteStreamPool;
+pub(crate) use transport::TonicConnector;
 
 #[cfg(test)]
 mod contract_tests {

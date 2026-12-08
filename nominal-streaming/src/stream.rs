@@ -49,12 +49,17 @@ use crate::consumer::NominalCoreConsumer;
 use crate::consumer::RequestConsumerWithFallback;
 use crate::consumer::WriteRequestConsumer;
 use crate::listener::LoggingListener;
+use crate::listener::NominalStreamListener;
 use crate::types::ChannelDescriptor;
 use crate::types::IntoPoints;
 use crate::types::IntoTimestamp;
+use crate::write_stream::Accounting;
+use crate::write_stream::StreamConnector;
+use crate::write_stream::TonicConnector;
 use crate::write_stream::Transport;
 use crate::write_stream::WriteStreamMetricsSnapshot;
 use crate::write_stream::WriteStreamOpts;
+use crate::write_stream::WriteStreamPool;
 
 /// Configuration for a [`NominalDatasetStream`].
 ///
@@ -65,10 +70,26 @@ use crate::write_stream::WriteStreamOpts;
 pub struct NominalStreamOpts {
     /// Maximum submitted data points per output request. Must be greater than zero.
     /// Oversized buffers are split by the background processor.
+    ///
+    /// With [`Transport::V2Grpc`] this is the capacity of each of the two write buffers, and so
+    /// still decides when a writer flushes and when `push()` has to wait for a buffer. It does
+    /// not size the messages sent: those are cut by encoded bytes, see
+    /// [`WriteStreamOpts::target_chunk_bytes`].
     pub max_points_per_record: usize,
+    /// How long points may wait in a write buffer before the background processor flushes it.
+    ///
+    /// With [`Transport::V2Grpc`] it means the same: every flush is built into chunks and
+    /// handed to the stream pool.
     pub max_request_delay: Duration,
+    /// Requests that may wait for a dispatcher thread before `push()` blocks.
+    ///
+    /// Not used with [`Transport::V2Grpc`], which has no request queue: `push()` blocks on
+    /// [`WriteStreamOpts::max_in_flight_bytes`] instead.
     pub max_buffered_requests: usize,
     /// Number of threads sending requests to the consumer. Must be greater than zero.
+    ///
+    /// Not used with [`Transport::V2Grpc`], which has no dispatcher threads:
+    /// [`WriteStreamOpts::streams`] sets how much is sent in parallel.
     pub request_dispatcher_tasks: usize,
     pub base_api_url: String,
     /// Emit request runtime metrics from the builder's Core consumer. Disabled by default.
@@ -77,10 +98,16 @@ pub struct NominalStreamOpts {
     /// Pending metrics are bounded and discarded on shutdown; no extra requests are sent.
     /// File-only streams are unaffected.
     /// Configure manually supplied consumers separately.
+    ///
+    /// These are metrics of v1 requests. [`Transport::V2Grpc`] ignores this option for now;
+    /// read [`NominalDatasetStream::write_stream_metrics`] instead.
     pub track_metrics: bool,
     /// Channels the caller emits through the stream that carry metrics rather than data,
     /// beyond the request metrics `track_metrics` emits itself. They are excluded from
     /// request latency measurements when `track_metrics` is enabled.
+    ///
+    /// Ignored by [`Transport::V2Grpc`] along with `track_metrics`; the channels themselves are
+    /// streamed like any other.
     pub additional_metric_channels: Vec<String>,
     /// Program name and version at the start of the `User-Agent` header of requests from the
     /// Core consumer [`NominalDatasetStreamBuilder`] builds. See [`ProductAgent`].
@@ -317,6 +344,10 @@ impl NominalDatasetStreamBuilder {
     /// `with_file_fallback` file is created when a request first fails, and is
     /// named after the given path with the stream's start time (UTC) appended to
     /// the file name: `fallback.avro` becomes `fallback_20260101_120000.avro`.
+    ///
+    /// With [`Transport::V2Grpc`] the stream must go to Core and nowhere else: `stream_to_file`
+    /// and `with_file_fallback` are errors, as are invalid [`WriteStreamOpts`]. Nothing connects
+    /// until the first points are flushed.
     pub fn try_build(self) -> Result<NominalDatasetStream, StreamBuildError> {
         if self.stream_to_core.is_none() && self.stream_to_file.is_none() {
             return Err(StreamBuildError::Invalid(
@@ -336,6 +367,11 @@ impl NominalDatasetStreamBuilder {
             return Err(StreamBuildError::Invalid(
                 "max_points_per_record must be greater than zero",
             ));
+        }
+        match self.opts.transport {
+            Transport::V1Http => {}
+            // Before anything below creates a file or a client the v2 transport can't use.
+            Transport::V2Grpc => return self.try_build_write_stream(),
         }
         if self.opts.request_dispatcher_tasks == 0 {
             return Err(StreamBuildError::Invalid(
@@ -364,6 +400,55 @@ impl NominalDatasetStreamBuilder {
                 self.into_stream(DualWriteRequestConsumer::new(core, file))
             }
         })
+    }
+
+    /// Builds a stream on the v2 gRPC transport. The checks shared with v1 have already passed.
+    fn try_build_write_stream(self) -> Result<NominalDatasetStream, StreamBuildError> {
+        let Some((token, dataset_rid, handle)) = self.stream_to_core else {
+            return Err(StreamBuildError::Invalid(
+                "the v2-grpc transport requires stream_to_core",
+            ));
+        };
+        // Points the server never accepts are reported to listeners and dropped: nothing yet
+        // converts a v2 chunk back into the v1 request the file consumers write.
+        if self.stream_to_file.is_some() {
+            return Err(StreamBuildError::Invalid(
+                "stream_to_file is not supported with the v2-grpc transport",
+            ));
+        }
+        if self.file_fallback.is_some() {
+            return Err(StreamBuildError::Invalid(
+                "with_file_fallback is not supported with the v2-grpc transport",
+            ));
+        }
+        self.opts
+            .write_stream
+            .validate()
+            .map_err(StreamBuildError::Invalid)?;
+        if self.opts.track_metrics || !self.opts.additional_metric_channels.is_empty() {
+            debug!(
+                "track_metrics and additional_metric_channels describe v1 requests and are \
+                 ignored by the v2-grpc transport"
+            );
+        }
+
+        // The channel may start its background work as it is built.
+        let connector = off_runtime_workers(|| {
+            TonicConnector::new(
+                &handle,
+                &self.opts.base_api_url,
+                &token,
+                &self.opts.user_agent,
+                &self.opts.write_stream,
+            )
+        })?;
+        Ok(NominalDatasetStream::new_with_stream_connector(
+            Arc::new(connector),
+            &dataset_rid,
+            &handle,
+            self.listeners,
+            self.opts,
+        ))
     }
 
     fn core_consumer(&self) -> Result<Option<NominalCoreConsumer<BearerToken>>, StreamBuildError> {
@@ -438,7 +523,16 @@ pub struct NominalDatasetStream {
     secondary_buffer: Arc<SeriesBuffer>,
     primary_handle: thread::JoinHandle<()>,
     secondary_handle: thread::JoinHandle<()>,
+    /// The stream pool of the v2 gRPC transport. `None` on the v1 path.
+    ///
+    /// Each batch processor holds its own reference, so the pool, and with it the input of
+    /// every stream session, outlives any thread that can still submit points.
+    write_stream: Option<Arc<WriteStreamPool>>,
     /// Records the total time spent processing batches on background threads.
+    ///
+    /// With the v2 gRPC transport this covers building chunks and waiting for room in the
+    /// stream pool, where on the v1 path it covers building requests and waiting for room in
+    /// the request queue.
     ///
     /// This field is only available when the `instrument` feature is enabled.
     /// This field is *not* SemVer-compliant -- it may be removed during a minor version bump.
@@ -446,6 +540,8 @@ pub struct NominalDatasetStream {
     #[cfg(feature = "instrument")]
     pub batch_processor_ns: Arc<AtomicU64>,
     /// Records the total time dispatching batched points on background threads.
+    ///
+    /// The v2 gRPC transport has no dispatcher threads, so this stays zero with it.
     ///
     /// This field is only available when the `instrument` feature is enabled.
     /// This field is *not* SemVer-compliant -- it may be removed during a minor version bump.
@@ -473,14 +569,111 @@ impl NominalDatasetStream {
             opts.request_dispatcher_tasks > 0,
             "request_dispatcher_tasks must be greater than zero"
         );
-        let primary_buffer = Arc::new(SeriesBuffer::new(opts.max_points_per_record));
-        let secondary_buffer = Arc::new(SeriesBuffer::new(opts.max_points_per_record));
-
         let (request_tx, request_rx) =
             crossbeam_channel::bounded::<(WriteRequestNominal, usize)>(opts.max_buffered_requests);
 
-        let running = Arc::new(AtomicBool::new(true));
+        let stream = Self::start(
+            opts,
+            Arc::new(AtomicUsize::new(0)),
+            BatchSink::Requests(request_tx),
+        );
+
+        let consumer = Arc::new(consumer);
+
+        for i in 0..stream.opts.request_dispatcher_tasks {
+            thread::Builder::new()
+                .name(format!("nmstream_dispatch_{i}"))
+                .spawn({
+                    let running = Arc::clone(&stream.running);
+                    let unflushed_points = Arc::clone(&stream.unflushed_points);
+                    let rx = request_rx.clone();
+                    let consumer = consumer.clone();
+                    #[cfg(feature = "instrument")]
+                    let disp_ns = Arc::clone(&stream.dispatcher_ns);
+                    move || {
+                        debug!("starting request dispatcher #{}", i);
+                        request_dispatcher(
+                            running,
+                            unflushed_points,
+                            rx,
+                            consumer,
+                            #[cfg(feature = "instrument")]
+                            disp_ns,
+                        );
+                    }
+                })
+                .unwrap();
+        }
+
+        stream
+    }
+
+    /// Starts a stream on the v2 gRPC transport, opening its `WriteStream` calls through
+    /// `connector`.
+    ///
+    /// The builder passes the tonic transport. Tests pass an in-memory server, which is why
+    /// this takes the connector and not a URL and a token.
+    ///
+    /// A [`LoggingListener`] is appended to `listeners`, so dropped points are always logged.
+    ///
+    /// `handle` is the runtime the stream sessions run on. Something other than the thread that
+    /// drops the stream has to keep driving it, since the drop waits for the sessions to get
+    /// every point answered.
+    ///
+    /// # Panics
+    /// Panics if `opts.max_points_per_record` is zero or `opts.write_stream` is invalid.
+    pub(crate) fn new_with_stream_connector(
+        connector: Arc<dyn StreamConnector>,
+        dataset_rid: &ResourceIdentifier,
+        handle: &tokio::runtime::Handle,
+        mut listeners: Vec<Arc<dyn NominalStreamListener>>,
+        opts: NominalStreamOpts,
+    ) -> Self {
+        assert!(
+            opts.max_points_per_record > 0,
+            "max_points_per_record must be greater than zero"
+        );
+        if let Err(reason) = opts.write_stream.validate() {
+            panic!("{reason}");
+        }
+
+        listeners.push(Arc::new(LoggingListener));
+
+        // Writers add to this count and the pool's accounting subtracts from it, once for
+        // every point, when the point's chunk is answered or the point is refused.
         let unflushed_points = Arc::new(AtomicUsize::new(0));
+        let accounting = Arc::new(Accounting::new(
+            opts.write_stream.max_in_flight_bytes,
+            Arc::clone(&unflushed_points),
+            listeners,
+        ));
+        let pool = Arc::new(off_runtime_workers(|| {
+            WriteStreamPool::new(
+                handle,
+                connector,
+                dataset_rid,
+                &opts.write_stream,
+                accounting,
+            )
+        }));
+
+        Self::start(opts, unflushed_points, BatchSink::WriteStream(pool))
+    }
+
+    /// Starts the two batch processors, which move buffered points into `sink`.
+    ///
+    /// The caller starts whatever takes the points from there and subtracts them from
+    /// `unflushed_points`.
+    fn start(opts: NominalStreamOpts, unflushed_points: Arc<AtomicUsize>, sink: BatchSink) -> Self {
+        let primary_buffer = Arc::new(SeriesBuffer::new(opts.max_points_per_record));
+        let secondary_buffer = Arc::new(SeriesBuffer::new(opts.max_points_per_record));
+
+        let running = Arc::new(AtomicBool::new(true));
+
+        let write_stream = match &sink {
+            BatchSink::Requests(_) => None,
+            BatchSink::WriteStream(pool) => Some(Arc::clone(pool)),
+        };
 
         #[cfg(feature = "instrument")]
         let batch_processor_ns = Arc::new(AtomicU64::new(0));
@@ -492,14 +685,14 @@ impl NominalDatasetStream {
             .spawn({
                 let points_buffer = Arc::clone(&primary_buffer);
                 let running = running.clone();
-                let tx = request_tx.clone();
+                let sink = sink.clone();
                 #[cfg(feature = "instrument")]
                 let bp_ns = Arc::clone(&batch_processor_ns);
                 move || {
                     batch_processor(
                         running,
                         points_buffer,
-                        tx,
+                        sink,
                         opts.max_request_delay,
                         #[cfg(feature = "instrument")]
                         bp_ns,
@@ -519,7 +712,7 @@ impl NominalDatasetStream {
                     batch_processor(
                         running,
                         secondary_buffer,
-                        request_tx,
+                        sink,
                         opts.max_request_delay,
                         #[cfg(feature = "instrument")]
                         bp_ns,
@@ -527,33 +720,6 @@ impl NominalDatasetStream {
                 }
             })
             .unwrap();
-
-        let consumer = Arc::new(consumer);
-
-        for i in 0..opts.request_dispatcher_tasks {
-            thread::Builder::new()
-                .name(format!("nmstream_dispatch_{i}"))
-                .spawn({
-                    let running = Arc::clone(&running);
-                    let unflushed_points = Arc::clone(&unflushed_points);
-                    let rx = request_rx.clone();
-                    let consumer = consumer.clone();
-                    #[cfg(feature = "instrument")]
-                    let disp_ns = Arc::clone(&dispatcher_ns);
-                    move || {
-                        debug!("starting request dispatcher #{}", i);
-                        request_dispatcher(
-                            running,
-                            unflushed_points,
-                            rx,
-                            consumer,
-                            #[cfg(feature = "instrument")]
-                            disp_ns,
-                        );
-                    }
-                })
-                .unwrap();
-        }
 
         NominalDatasetStream {
             opts,
@@ -563,6 +729,7 @@ impl NominalDatasetStream {
             secondary_buffer,
             primary_handle,
             secondary_handle,
+            write_stream,
             #[cfg(feature = "instrument")]
             batch_processor_ns,
             #[cfg(feature = "instrument")]
@@ -572,8 +739,7 @@ impl NominalDatasetStream {
 
     /// Counters of the v2 gRPC transport, or `None` when the stream uses another transport.
     pub fn write_stream_metrics(&self) -> Option<WriteStreamMetricsSnapshot> {
-        // STUB: filled in with the stream pool integration.
-        None
+        self.write_stream.as_ref().map(|pool| pool.metrics())
     }
 
     pub fn double_writer(&self, channel_descriptor: ChannelDescriptor) -> NominalDoubleWriter<'_> {
@@ -1137,10 +1303,72 @@ fn into_series(points: HashMap<ChannelDescriptor, PointsType>) -> Vec<Series> {
         .collect()
 }
 
+/// Runs `spawn_tasks`, which spawns tasks onto a runtime, on a thread that is not one of a
+/// runtime's workers.
+///
+/// A task spawned from a worker waits in that worker's own LIFO slot, where no other worker can
+/// take it. A caller that builds a stream inside a task and then keeps the worker without
+/// yielding, in a blocked `push()` or in the stream's drop, would wait on a task that only its
+/// own worker could start. Spawned from any other thread, a task goes to the queue all workers
+/// share.
+fn off_runtime_workers<R: Send>(spawn_tasks: impl FnOnce() -> R + Send) -> R {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return spawn_tasks();
+    }
+    thread::scope(|scope| scope.spawn(spawn_tasks).join())
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+/// Where a batch processor sends the points it takes from its buffer.
+///
+/// Whatever is on the other side subtracts every point from the stream's `unflushed_points`
+/// once it is done with it.
+#[derive(Clone)]
+enum BatchSink {
+    /// The v1 path: requests of at most `max_points_per_record` points, queued for the request
+    /// dispatchers.
+    Requests(crossbeam_channel::Sender<(WriteRequestNominal, usize)>),
+    /// The v2 gRPC path: the stream pool, which builds its own chunks from the points.
+    WriteStream(Arc<WriteStreamPool>),
+}
+
+impl BatchSink {
+    /// Hands over everything taken from a buffer in one flush. It blocks while the other side
+    /// has no room, which is what holds writers back.
+    fn send(
+        &self,
+        points: HashMap<ChannelDescriptor, PointsType>,
+        point_count: usize,
+        max_points_per_record: usize,
+    ) {
+        match self {
+            BatchSink::Requests(request_chan) => {
+                let series = into_series(points);
+
+                for_each_record(
+                    series,
+                    point_count,
+                    max_points_per_record,
+                    |series, count| {
+                        let request = WriteRequestNominal {
+                            series,
+                            session_name: None,
+                        };
+                        if let Err(error) = request_chan.send((request, count)) {
+                            error!("failed to send request to dispatcher: {error}");
+                        }
+                    },
+                );
+            }
+            BatchSink::WriteStream(pool) => pool.submit(points),
+        }
+    }
+}
+
 fn batch_processor(
     running: Arc<AtomicBool>,
     points_buffer: Arc<SeriesBuffer>,
-    request_chan: crossbeam_channel::Sender<(WriteRequestNominal, usize)>,
+    sink: BatchSink,
     max_request_delay: Duration,
     #[cfg(feature = "instrument")] bp_ns: Arc<AtomicU64>,
 ) {
@@ -1152,7 +1380,9 @@ fn batch_processor(
         if points_buffer.is_empty() {
             if !still_running {
                 debug!("batch processor thread exiting due to running flag");
-                drop(request_chan);
+                // This thread has nothing left to send, so it lets go of the request queue (v1)
+                // or of the stream pool (v2). Each closes once nobody holds it.
+                drop(sink);
                 break;
             } else {
                 debug!("empty points buffer, waiting");
@@ -1170,22 +1400,7 @@ fn batch_processor(
             debug!("notified one waiting thread after clearing points buffer");
         }
 
-        let series = into_series(points);
-
-        for_each_record(
-            series,
-            point_count,
-            points_buffer.max_capacity,
-            |series, count| {
-                let request = WriteRequestNominal {
-                    series,
-                    session_name: None,
-                };
-                if let Err(error) = request_chan.send((request, count)) {
-                    error!("failed to send request to dispatcher: {error}");
-                }
-            },
-        );
+        sink.send(points, point_count, points_buffer.max_capacity);
 
         #[cfg(feature = "instrument")]
         bp_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -1205,6 +1420,15 @@ impl Drop for NominalDatasetStream {
         // Wake sleeping workers to flush pending points and exit.
         self.primary_handle.thread().unpark();
         self.secondary_handle.thread().unpark();
+        // A point is counted from the moment a writer hands it over until a dispatcher (v1) or
+        // the stream pool's accounting (v2) is done with it, so zero means nothing is left in a
+        // buffer, in a batch processor's hands or unanswered on a stream.
+        //
+        // On the v2 path the pool is still alive all through this wait: this stream holds a
+        // reference, and so does each batch processor until it exits. A processor blocked on the
+        // pool's byte budget is therefore let through as the sessions get answers. Only once
+        // the last reference is gone do the sessions see their input close and exit, and
+        // nothing waits for them.
         loop {
             let count = self.unflushed_points.load(Ordering::Acquire);
             if count == 0 {
@@ -1273,3 +1497,6 @@ mod tests;
 
 #[cfg(test)]
 mod flow_control_tests;
+
+#[cfg(test)]
+mod write_stream_tests;
