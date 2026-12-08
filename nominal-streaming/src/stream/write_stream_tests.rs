@@ -379,7 +379,6 @@ fn drop_within(stream: NominalDatasetStream, limit: Duration) {
 }
 
 #[test]
-#[ignore = "needs the session and chunk builder"]
 fn pushed_points_are_all_acknowledged_before_drop_returns() {
     const WRITER_POINTS: usize = 5_000;
     const ENQUEUED_POINTS: usize = 1_000;
@@ -455,7 +454,6 @@ fn pushed_points_are_all_acknowledged_before_drop_returns() {
 }
 
 #[test]
-#[ignore = "needs the session and chunk builder"]
 fn concurrent_producers_lose_no_points_under_backpressure() {
     const PRODUCERS: usize = 8;
     const BATCHES: usize = 100;
@@ -517,7 +515,6 @@ fn concurrent_producers_lose_no_points_under_backpressure() {
 }
 
 #[test]
-#[ignore = "needs the session and chunk builder"]
 fn points_pushed_after_the_runtime_is_gone_are_dropped_and_reported() {
     const POINTS: usize = 100;
 
@@ -544,7 +541,6 @@ fn points_pushed_after_the_runtime_is_gone_are_dropped_and_reported() {
 }
 
 #[test]
-#[ignore = "needs the session and chunk builder"]
 fn write_stream_metrics_report_acknowledged_points() {
     const POINTS: usize = 2_000;
 
@@ -592,7 +588,6 @@ fn write_stream_metrics_report_acknowledged_points() {
 }
 
 #[test]
-#[ignore = "needs the session and chunk builder"]
 fn push_blocks_on_a_full_byte_budget_and_resumes_when_the_server_answers() {
     const POINTS_PER_BATCH: usize = 4;
     const BATCHES: usize = 24;
@@ -675,7 +670,6 @@ fn push_blocks_on_a_full_byte_budget_and_resumes_when_the_server_answers() {
 }
 
 #[test]
-#[ignore = "needs the session and chunk builder"]
 fn rejected_chunks_reach_listeners_and_still_let_drop_return() {
     const POINTS: usize = 300;
 
@@ -698,7 +692,6 @@ fn rejected_chunks_reach_listeners_and_still_let_drop_return() {
 }
 
 #[test]
-#[ignore = "needs the session and chunk builder"]
 fn a_stream_built_and_dropped_inside_a_runtime_task_drains() {
     const CHANNELS: usize = 64;
     const POINTS_PER_CHANNEL: usize = 10;
@@ -734,7 +727,6 @@ fn a_stream_built_and_dropped_inside_a_runtime_task_drains() {
 }
 
 #[test]
-#[ignore = "needs the tonic transport, session and chunk builder"]
 fn an_idle_v2_stream_builds_and_drops_without_a_server() {
     let runtime = runtime();
 

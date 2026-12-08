@@ -25,6 +25,7 @@
 //! | --- | --- |
 //! | `schema` | Schema keys, schema ids, pinning a key to a stream, the per-stream schema budget |
 //! | `chunk` | Building encoded `WriteChunk`s from buffered points, client-side limit checks |
+//! | `limits` | The per-field limits channel-writer validates, checked on the client |
 //! | `session` | The owner task of one stream: window, acks, declarations, reconnect and replay |
 //! | `transport` | The tonic channel: TLS, endpoint, bearer token, the raw-bytes codec |
 //! | `pool` | K sessions, routing chunks to their stream, the global byte budget |
@@ -38,6 +39,8 @@
 mod accounting;
 mod budget;
 mod chunk;
+#[cfg(test)]
+mod end_to_end_tests;
 mod limits;
 mod metrics;
 mod pool;
@@ -46,6 +49,8 @@ mod session;
 #[cfg(test)]
 mod testing;
 mod transport;
+#[cfg(test)]
+mod wire_tests;
 
 use std::fmt;
 use std::pin::Pin;

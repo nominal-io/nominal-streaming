@@ -33,6 +33,7 @@
 //! server no real one would be: answers out of order, several sequence numbers in one `Accepted`,
 //! or a transport that stops taking requests.
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
@@ -223,6 +224,96 @@ fn column_timestamps(column: &ChannelData) -> Vec<i64> {
         .iter()
         .map(|t| t.seconds * 1_000_000_000 + i64::from(t.nanos))
         .collect()
+}
+
+/// The value of one point as the server decoded it.
+///
+/// Doubles are kept as their bits, so that a NaN equals itself and a test can require the exact
+/// value back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PointValue {
+    Double(u64),
+    String(String),
+    Int(i64),
+    Uint64(u64),
+    DoubleArray(Vec<u64>),
+    StringArray(Vec<String>),
+    Struct(String),
+}
+
+impl PointValue {
+    pub fn double(value: f64) -> Self {
+        Self::Double(value.to_bits())
+    }
+
+    pub fn double_array(values: &[f64]) -> Self {
+        Self::DoubleArray(values.iter().map(|value| value.to_bits()).collect())
+    }
+}
+
+/// The points of one column, in order: timestamp (unix nanoseconds) and value.
+///
+/// Panics if the column has another number of timestamps than of values, which the server's
+/// validation refuses. Log columns have no values and give no points.
+pub(crate) fn column_points(column: &ChannelData) -> Vec<(i64, PointValue)> {
+    let Some(Data::Points(points)) = &column.data else {
+        return Vec::new();
+    };
+    let values: Vec<PointValue> = match points.values.as_ref().and_then(|v| v.values.as_ref()) {
+        Some(values::Values::Doubles(v)) => {
+            v.values.iter().map(|x| PointValue::double(*x)).collect()
+        }
+        Some(values::Values::Strings(v)) => {
+            v.values.iter().cloned().map(PointValue::String).collect()
+        }
+        Some(values::Values::Ints(v)) => v.values.iter().copied().map(PointValue::Int).collect(),
+        Some(values::Values::Uint64s(v)) => {
+            v.values.iter().copied().map(PointValue::Uint64).collect()
+        }
+        Some(values::Values::DoubleArrays(v)) => v
+            .arrays
+            .iter()
+            .map(|array| PointValue::double_array(&array.values))
+            .collect(),
+        Some(values::Values::StringArrays(v)) => v
+            .arrays
+            .iter()
+            .map(|array| PointValue::StringArray(array.values.clone()))
+            .collect(),
+        Some(values::Values::Structs(v)) => {
+            v.values.iter().cloned().map(PointValue::Struct).collect()
+        }
+        None => Vec::new(),
+    };
+    let timestamps = column_timestamps(column);
+    assert_eq!(
+        timestamps.len(),
+        values.len(),
+        "a column must have as many timestamps as values"
+    );
+    timestamps.into_iter().zip(values).collect()
+}
+
+/// One column of a chunk the server accepted, with the schema it was declared under.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct WrittenColumn {
+    /// The call the chunk arrived on: an index into [`FakeChannelWriter::calls`].
+    pub call: usize,
+    pub schema: Schema,
+    pub data: ChannelData,
+}
+
+impl WrittenColumn {
+    /// The channel the schema names, as the client describes it.
+    pub fn channel(&self) -> ChannelDescriptor {
+        descriptor(&self.schema)
+    }
+
+    /// The declared type. Panics on a number that is not a `ChannelType`, which the server's
+    /// validation refuses.
+    pub fn channel_type(&self) -> ChannelType {
+        ChannelType::try_from(self.schema.r#type).expect("a declared schema has a defined type")
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -515,6 +606,8 @@ struct State {
     calls: Vec<CallLog>,
     /// Accepted timestamps per channel, in the order they were written, duplicates included.
     accepted: HashMap<ChannelDescriptor, Vec<i64>>,
+    /// Every column of every accepted chunk, in the order they were written.
+    columns: Vec<WrittenColumn>,
     max_outstanding: usize,
     faults: Faults,
 }
@@ -761,6 +854,29 @@ impl FakeChannelWriter {
     /// Every channel written to, with its timestamps as in [`Self::timestamps`].
     pub fn written(&self) -> HashMap<ChannelDescriptor, Vec<i64>> {
         self.shared.state.lock().accepted.clone()
+    }
+
+    /// Every column of every accepted chunk with its schema, in the order they were written,
+    /// replays included.
+    pub fn written_columns(&self) -> Vec<WrittenColumn> {
+        self.shared.state.lock().columns.clone()
+    }
+
+    /// The points written for each channel and type, in the order they arrived, duplicates
+    /// included. Unlike [`Self::written`] it keeps the values and tells apart two schemas that
+    /// share a channel and differ in type.
+    pub fn written_points(
+        &self,
+    ) -> BTreeMap<(ChannelDescriptor, ChannelType), Vec<(i64, PointValue)>> {
+        let state = self.shared.state.lock();
+        let mut points: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for column in &state.columns {
+            points
+                .entry((column.channel(), column.channel_type()))
+                .or_default()
+                .extend(column_points(&column.data));
+        }
+        points
     }
 
     /// Points written, counting a point once for each time it was written.
@@ -1246,6 +1362,7 @@ impl ServerCall {
 
         let mut seen = HashSet::new();
         let mut columns = Vec::with_capacity(chunk.channels.len());
+        let mut written = Vec::with_capacity(chunk.channels.len());
         for column in &chunk.channels {
             if !seen.insert(column.schema_id) {
                 return Err(rejection(
@@ -1266,7 +1383,13 @@ impl ServerCall {
                 ));
             }
             columns.push((descriptor(schema), column_timestamps(column)));
+            written.push(WrittenColumn {
+                call: self.index,
+                schema: schema.clone(),
+                data: column.clone(),
+            });
         }
+        state.columns.extend(written);
         for (channel, timestamps) in columns {
             state
                 .accepted
