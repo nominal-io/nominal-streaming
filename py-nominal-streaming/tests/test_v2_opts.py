@@ -36,11 +36,12 @@ class TestV2TransportOpts(unittest.TestCase):
             .with_v2_max_chunk_bytes(1024 * 1024)
             .with_v2_global_byte_budget(16 * 1024 * 1024)
             .with_v2_compression("gzip")
+            .with_v2_compression("zstd")
         )
         self.assertEqual(opts.transport, "v2-grpc")
 
         with self.assertRaises(ValueError):
-            opts.with_v2_compression("zstd")
+            opts.with_v2_compression("lz4")
 
 
 if __name__ == "__main__":

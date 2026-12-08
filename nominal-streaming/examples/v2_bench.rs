@@ -733,6 +733,7 @@ fn run_live_one(
             profile.name(),
             match v2_opts.compression {
                 V2Compression::Gzip => "v2-gzip",
+                V2Compression::Zstd => "v2-zstd",
                 _ => "v2-none",
             },
             m.points_acked,
@@ -1087,10 +1088,77 @@ fn run_sweep(args: &HashMap<String, String>) {
                 4,
                 V2Compression::Gzip,
             ),
+            (
+                "K=4  S=4M  W=4 zstd",
+                4,
+                4 * 1024 * 1024,
+                4,
+                V2Compression::Zstd,
+            ),
+            (
+                "K=8  S=4M  W=4 zstd",
+                8,
+                4 * 1024 * 1024,
+                4,
+                V2Compression::Zstd,
+            ),
         ];
         for &(label, k, s, w, comp) in configs {
             if run_step(label, None, k, s, w, comp) {
                 println!("Stopping pool sweep on first nack/error.");
+                return;
+            }
+        }
+    }
+
+    if mode == "zstd" {
+        let configs: &[(&str, usize, usize, usize, V2Compression)] = &[
+            (
+                "K=1  S=4M  W=4 zstd",
+                1,
+                4 * 1024 * 1024,
+                4,
+                V2Compression::Zstd,
+            ),
+            (
+                "K=2  S=4M  W=4 zstd",
+                2,
+                4 * 1024 * 1024,
+                4,
+                V2Compression::Zstd,
+            ),
+            (
+                "K=4  S=4M  W=4 zstd",
+                4,
+                4 * 1024 * 1024,
+                4,
+                V2Compression::Zstd,
+            ),
+            (
+                "K=8  S=4M  W=4 zstd",
+                8,
+                4 * 1024 * 1024,
+                4,
+                V2Compression::Zstd,
+            ),
+            (
+                "K=16 S=4M  W=4 zstd",
+                16,
+                4 * 1024 * 1024,
+                4,
+                V2Compression::Zstd,
+            ),
+            (
+                "K=4  S=1M  W=4 zstd",
+                4,
+                1024 * 1024,
+                4,
+                V2Compression::Zstd,
+            ),
+        ];
+        for &(label, k, s, w, comp) in configs {
+            if run_step(label, None, k, s, w, comp) {
+                println!("Stopping zstd sweep on first nack/error.");
                 return;
             }
         }
@@ -1149,8 +1217,9 @@ fn main() {
         if let Some(c) = args.get("compression").map(String::as_str) {
             v2_opts = v2_opts.with_compression(match c {
                 "gzip" => V2Compression::Gzip,
+                "zstd" => V2Compression::Zstd,
                 "none" => V2Compression::None,
-                other => panic!("unknown --compression {other:?}; use none or gzip"),
+                other => panic!("unknown --compression {other:?}; use none, gzip, or zstd"),
             });
         }
         run_live(profile_arg, points, seed, transport, v2_opts);

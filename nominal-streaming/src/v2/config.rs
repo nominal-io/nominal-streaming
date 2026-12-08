@@ -36,7 +36,8 @@ pub enum StreamTransport {
 
 /// Per-message gRPC compression codec for the channel-writer v2 `WriteStream` transport.
 ///
-/// Channel-writer's native gRPC server accepts uncompressed (`None`) and `Gzip` messages today.
+/// Channel-writer's native gRPC server accepts uncompressed (`None`), `Gzip`, and `Zstd`
+/// (`grpc-encoding: zstd`, scout#28646) messages.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum V2Compression {
@@ -45,6 +46,8 @@ pub enum V2Compression {
     None,
     /// Compress each gRPC message with gzip (`grpc-encoding: gzip`).
     Gzip,
+    /// Compress each gRPC message with zstd (`grpc-encoding: zstd`).
+    Zstd,
 }
 
 /// Configuration for the channel-writer v2 gRPC `WriteStream` transport (Pass 1).

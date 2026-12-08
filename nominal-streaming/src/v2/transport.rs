@@ -224,8 +224,14 @@ impl GrpcWriteStreamClient {
 
         let mut client =
             NominalChannelWriterServiceClient::with_interceptor(self.channel.clone(), add_metadata);
-        if self.compression == V2Compression::Gzip {
-            client = client.send_compressed(CompressionEncoding::Gzip);
+        match self.compression {
+            V2Compression::None => {}
+            V2Compression::Gzip => {
+                client = client.send_compressed(CompressionEncoding::Gzip);
+            }
+            V2Compression::Zstd => {
+                client = client.send_compressed(CompressionEncoding::Zstd);
+            }
         }
 
         client

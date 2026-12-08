@@ -403,8 +403,9 @@ impl tonic::codegen::Service<Request<Body>> for MockChannelWriterSvc {
         Box::pin(async move {
             let path = req.uri().path();
             if path == "/nominal.channel_writer.v2.NominalChannelWriterService/WriteStream" {
-                let mut grpc =
-                    Grpc::new(ProstCodec::default()).accept_compressed(CompressionEncoding::Gzip);
+                let mut grpc = Grpc::new(ProstCodec::default())
+                    .accept_compressed(CompressionEncoding::Gzip)
+                    .accept_compressed(CompressionEncoding::Zstd);
                 let res = grpc.streaming(WriteStreamHandler { state }, req).await;
                 Ok(res)
             } else {
@@ -584,6 +585,37 @@ async fn v2_supports_gzip_compression() {
 
     let encodings = state.seen_encodings.lock().clone();
     assert!(encodings.iter().any(|e| e.as_deref() == Some("gzip")));
+    assert_eq!(state.total_recorded_points(), 500);
+    assert!(listener.errors().is_empty());
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_supports_zstd_compression() {
+    let (base_url, state, server) = start_mock_server().await;
+    let listener = RecordingListener::new();
+    let stream = build_v2_stream(
+        &base_url,
+        V2StreamOpts::default()
+            .with_pool_size(1)
+            .with_compression(V2Compression::Zstd),
+        Arc::clone(&listener),
+    );
+
+    {
+        let mut w = stream.double_writer(ChannelDescriptor::new("zstd_ch"));
+        for i in 0..500 {
+            w.push(Duration::from_secs(1_700_000_000 + i), i as f64);
+        }
+    }
+    stream.flush_async().await;
+
+    let metrics = stream.v2_metrics().unwrap();
+    assert_eq!(metrics.points_acked, 500);
+    drop(stream);
+
+    let encodings = state.seen_encodings.lock().clone();
+    assert!(encodings.iter().any(|e| e.as_deref() == Some("zstd")));
     assert_eq!(state.total_recorded_points(), 500);
     assert!(listener.errors().is_empty());
     server.abort();

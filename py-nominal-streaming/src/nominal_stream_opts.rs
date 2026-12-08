@@ -34,8 +34,9 @@ fn parse_v2_compression(value: &str) -> PyResult<V2Compression> {
     match value {
         "none" => Ok(V2Compression::None),
         "gzip" => Ok(V2Compression::Gzip),
+        "zstd" => Ok(V2Compression::Zstd),
         other => Err(PyValueError::new_err(format!(
-            "invalid v2 compression {other:?}: expected 'none' or 'gzip'"
+            "invalid v2 compression {other:?}: expected 'none', 'gzip', or 'zstd'"
         ))),
     }
 }

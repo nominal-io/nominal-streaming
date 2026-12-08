@@ -89,10 +89,10 @@ class PyNominalStreamOpts:
         """Set the global in-memory byte budget for the v2 gRPC transport, in bytes."""
 
     def with_v2_compression(self, compression: str) -> Self:
-        """Set per-message gRPC compression for v2 (``"none"`` or ``"gzip"``).
+        """Set per-message gRPC compression for v2 (``"none"``, ``"gzip"``, or ``"zstd"``).
 
         Raises:
-            ValueError: If ``compression`` is not ``"none"`` or ``"gzip"``.
+            ValueError: If ``compression`` is not ``"none"``, ``"gzip"``, or ``"zstd"``.
         """
 
     @property
