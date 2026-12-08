@@ -209,6 +209,9 @@ impl TonicConnector {
             WriteStreamCompression::Gzip => {
                 Grpc::new(channel).send_compressed(CompressionEncoding::Gzip)
             }
+            WriteStreamCompression::Zstd => {
+                Grpc::new(channel).send_compressed(CompressionEncoding::Zstd)
+            }
         };
 
         Ok(Self {

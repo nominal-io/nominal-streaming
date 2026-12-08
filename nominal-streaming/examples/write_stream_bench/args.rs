@@ -206,7 +206,14 @@ impl Given {
             Some("gzip") => {
                 write_stream = write_stream.with_compression(WriteStreamCompression::Gzip)
             }
-            Some(other) => return Err(format!("--compression: {other:?} is not none or gzip")),
+            Some("zstd") => {
+                write_stream = write_stream.with_compression(WriteStreamCompression::Zstd)
+            }
+            Some(other) => {
+                return Err(format!(
+                    "--compression: {other:?} is not none, gzip or zstd"
+                ))
+            }
         }
         let max_schemas = match self.count("--max-schemas")? {
             Some(max_schemas) => max_schemas,
@@ -413,7 +420,7 @@ TRANSPORT
                                  closes its chunks, so they are often smaller [default: {chunk}]
     --budget-bytes <B>           Encoded chunk bytes built and not yet answered before the
                                  stream takes no more, and push() waits [default: {budget}]
-    --compression <codec>        none or gzip [default: none]
+    --compression <codec>        none, gzip or zstd [default: none]
   --target core only
     --runtime-threads <n>        Tokio worker threads [default: {runtime_threads}]
 

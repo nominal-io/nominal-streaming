@@ -33,7 +33,7 @@ prost = "0.13"
 reqwest = "0.13.4"
 serde_json = "1.0.150"
 thiserror = "2"
-tonic = { version = "0.13", features = ["gzip"] }
+tonic = { version = "0.13", features = ["gzip", "zstd"] }
 tokio = { version = "1", features = ["full", "tracing", "io-util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }

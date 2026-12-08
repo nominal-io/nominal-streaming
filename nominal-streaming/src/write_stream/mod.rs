@@ -141,8 +141,9 @@ impl FromStr for Transport {
 
 /// Per-message compression of requests on the v2 gRPC transport.
 ///
-/// channel-writer's gRPC server accepts gzip and identity. The 50 MiB message cap applies to the
-/// uncompressed message, so compression saves wire bytes and never fits more points in a message.
+/// channel-writer's gRPC server accepts identity and gzip, and zstd from channel-writer 0.1086.0
+/// on. The 50 MiB message cap applies to the uncompressed message, so compression saves wire
+/// bytes and never fits more points in a message.
 /// The client measures the same way: [`WriteStreamOpts::target_chunk_bytes`],
 /// [`WriteStreamOpts::max_in_flight_bytes`] and the byte counters of
 /// [`WriteStreamMetricsSnapshot`] are all sizes before compression.
@@ -154,6 +155,9 @@ pub enum WriteStreamCompression {
     None,
     /// Every request message is compressed with gzip.
     Gzip,
+    /// Every request message is compressed with zstd (`grpc-encoding: zstd`). The server must be
+    /// channel-writer 0.1086.0 or later; an older one fails the call with `UNIMPLEMENTED`.
+    Zstd,
 }
 
 /// Options for the v2 gRPC transport. They have no effect on [`Transport::V1Http`].
