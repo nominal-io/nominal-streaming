@@ -5,10 +5,14 @@
 //! refused on the client before being sent. Dropping the stream waits for that count to reach
 //! zero, so each point must be resolved exactly once, through one of the methods here.
 
+use std::panic::catch_unwind;
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
+
+use tracing::error;
 
 use crate::listener::NominalStreamListener;
 use crate::listener::WriteStreamEvent;
@@ -98,9 +102,15 @@ impl Accounting {
             .fetch_sub(chunk.points, Ordering::Release);
     }
 
+    /// Tells every listener. A listener is the caller's code and may panic. A panic must not
+    /// get past here: the caller of this function still has points to resolve, and unresolved
+    /// points keep the stream's shutdown waiting forever.
     fn notify(&self, event: &WriteStreamEvent<'_>) {
         for listener in &self.listeners {
-            listener.on_write_stream_event(event);
+            let outcome = catch_unwind(AssertUnwindSafe(|| listener.on_write_stream_event(event)));
+            if outcome.is_err() {
+                error!("a stream listener panicked while handling a write stream event");
+            }
         }
     }
 }
@@ -118,6 +128,7 @@ mod tests {
 
     use super::*;
     use crate::write_stream::ChunkChannel;
+    use crate::write_stream::QueuedChunk;
     use crate::write_stream::SchemaEntry;
     use crate::write_stream::SchemaKey;
 
@@ -160,11 +171,90 @@ mod tests {
                     stream_index: 0,
                     proto: Schema::default(),
                     encoded_len: 0,
+                    refusal: Default::default(),
                 }),
                 points,
             }],
             points,
         }
+    }
+
+    /// Panics on every event, as a caller's listener might.
+    #[derive(Debug)]
+    struct Panics;
+
+    impl NominalStreamListener for Panics {
+        fn on_error(&self, _error: &dyn Error, _request: &WriteRequestNominal) {}
+
+        fn on_write_stream_event(&self, _event: &WriteStreamEvent<'_>) {
+            panic!("listener");
+        }
+    }
+
+    #[test]
+    fn a_panicking_listener_strands_nothing_and_does_not_silence_the_others() {
+        let unflushed = Arc::new(AtomicUsize::new(35));
+        let recorder = Arc::new(Recorder::default());
+        let accounting = Accounting::new(
+            1_000,
+            Arc::clone(&unflushed),
+            vec![Arc::new(Panics), recorder.clone()],
+        );
+
+        let dropped = chunk("a", 10, 100);
+        accounting.budget.acquire(dropped.budget_bytes());
+        accounting.chunk_dropped(&dropped, &WriteStreamError::Rejected("no".to_string()));
+        accounting.points_rejected_before_send(
+            &[(ChannelDescriptor::new("b"), 25)],
+            &WriteStreamError::LimitExceeded("too long".to_string()),
+        );
+        accounting.stream_error(0, &WriteStreamError::StreamEnded("gone".to_string()));
+
+        assert_eq!(unflushed.load(Ordering::Acquire), 0);
+        assert_eq!(accounting.budget.in_use(), 0);
+        assert_eq!(
+            *recorder.dropped.lock().unwrap(),
+            vec![("a".to_string(), 10), ("b".to_string(), 25)]
+        );
+        assert_eq!(recorder.stream_errors.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_queued_chunk_nobody_takes_is_reported_as_dropped() {
+        let unflushed = Arc::new(AtomicUsize::new(30));
+        let recorder = Arc::new(Recorder::default());
+        let accounting = Arc::new(Accounting::new(
+            1_000,
+            Arc::clone(&unflushed),
+            vec![recorder.clone()],
+        ));
+
+        // Taken by a session: the session owes the resolution, the wrapper does nothing.
+        let taken = chunk("taken", 10, 100);
+        accounting.budget.acquire(taken.budget_bytes());
+        let taken = QueuedChunk::new(taken, Arc::clone(&accounting)).into_chunk();
+        assert_eq!(unflushed.load(Ordering::Acquire), 30);
+        assert_eq!(accounting.budget.in_use(), 100);
+        accounting.chunk_accepted(&taken, Duration::from_millis(1));
+
+        // A batch thread found room in a session's queue, the session stopped, and only then
+        // did the thread put its chunk in. Nobody will ever read that queue again. The chunk
+        // is resolved once the pool lets go of the queue.
+        let stranded = chunk("stranded", 20, 200);
+        accounting.budget.acquire(stranded.budget_bytes());
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        let room = sender.clone().try_reserve_owned().unwrap();
+        drop(receiver);
+        drop(room.send(QueuedChunk::new(stranded, Arc::clone(&accounting))));
+        assert!(sender.is_closed());
+        drop(sender);
+
+        assert_eq!(unflushed.load(Ordering::Acquire), 0);
+        assert_eq!(accounting.budget.in_use(), 0);
+        assert_eq!(
+            *recorder.dropped.lock().unwrap(),
+            vec![("stranded".to_string(), 20)]
+        );
     }
 
     #[test]

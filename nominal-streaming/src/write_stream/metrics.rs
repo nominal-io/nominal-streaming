@@ -4,12 +4,19 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-/// Histogram buckets: bucket `i` holds latencies below `2^i` microseconds. The last bucket is
-/// open-ended. 2^25 µs is about 34 s.
-const LATENCY_BUCKETS: usize = 26;
+/// Each power of two of microseconds is split into this many equal buckets, so a reported
+/// percentile is at most 1/16 above the true value.
+const SUB_BUCKETS: usize = 16;
+const SUB_BUCKET_BITS: u32 = SUB_BUCKETS.trailing_zeros();
+/// Latencies of 2^32 µs (about 71 minutes) and above share the last bucket.
+const MAX_LATENCY_BITS: u32 = 32;
+/// Buckets `0..16` hold one microsecond each. Above that, every power of two from 2^4 to 2^31
+/// has 16 buckets.
+const LATENCY_BUCKETS: usize =
+    SUB_BUCKETS + (MAX_LATENCY_BITS - SUB_BUCKET_BITS) as usize * SUB_BUCKETS;
 
 /// Live counters, shared by the chunk builder, the pool and every stream session.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct WriteStreamMetrics {
     points_sent: AtomicU64,
     bytes_sent: AtomicU64,
@@ -25,6 +32,27 @@ pub(crate) struct WriteStreamMetrics {
     dropped_points: AtomicU64,
     client_rejected_points: AtomicU64,
     ack_latency: [AtomicU64; LATENCY_BUCKETS],
+}
+
+impl Default for WriteStreamMetrics {
+    fn default() -> Self {
+        Self {
+            points_sent: AtomicU64::default(),
+            bytes_sent: AtomicU64::default(),
+            messages_sent: AtomicU64::default(),
+            points_acked: AtomicU64::default(),
+            bytes_acked: AtomicU64::default(),
+            messages_acked: AtomicU64::default(),
+            in_flight_messages: AtomicU64::default(),
+            reconnects: AtomicU64::default(),
+            stream_errors: AtomicU64::default(),
+            replayed_messages: AtomicU64::default(),
+            rejected_messages: AtomicU64::default(),
+            dropped_points: AtomicU64::default(),
+            client_rejected_points: AtomicU64::default(),
+            ack_latency: std::array::from_fn(|_| AtomicU64::default()),
+        }
+    }
 }
 
 impl WriteStreamMetrics {
@@ -109,9 +137,28 @@ impl WriteStreamMetrics {
 
 fn latency_bucket(latency: Duration) -> usize {
     let micros = latency.as_micros().min(u64::MAX as u128) as u64;
-    // Smallest i with micros < 2^i.
-    let bucket = (u64::BITS - micros.leading_zeros()) as usize;
-    bucket.min(LATENCY_BUCKETS - 1)
+    if micros < SUB_BUCKETS as u64 {
+        return micros as usize;
+    }
+    // 2^bits <= micros < 2^(bits + 1), with bits >= SUB_BUCKET_BITS.
+    let bits = u64::BITS - 1 - micros.leading_zeros();
+    if bits >= MAX_LATENCY_BITS {
+        return LATENCY_BUCKETS - 1;
+    }
+    let octave = (bits - SUB_BUCKET_BITS) as usize;
+    // The SUB_BUCKET_BITS bits below the leading one say which sixteenth of the octave it is.
+    let sub = ((micros >> (bits - SUB_BUCKET_BITS)) as usize) & (SUB_BUCKETS - 1);
+    SUB_BUCKETS + octave * SUB_BUCKETS + sub
+}
+
+/// The exclusive upper bound of a bucket, in microseconds.
+fn bucket_upper_bound_micros(bucket: usize) -> u64 {
+    if bucket < SUB_BUCKETS {
+        return bucket as u64 + 1;
+    }
+    let octave = ((bucket - SUB_BUCKETS) / SUB_BUCKETS) as u32;
+    let sub = ((bucket - SUB_BUCKETS) % SUB_BUCKETS) as u64;
+    (SUB_BUCKETS as u64 + sub + 1) << octave
 }
 
 /// The upper bound of the bucket holding the given quantile, or `None` with no samples.
@@ -125,16 +172,19 @@ fn percentile(buckets: &[u64; LATENCY_BUCKETS], quantile: f64) -> Option<Duratio
     for (i, count) in buckets.iter().enumerate() {
         seen += count;
         if seen >= rank {
-            return Some(Duration::from_micros(1 << i));
+            return Some(Duration::from_micros(bucket_upper_bound_micros(i)));
         }
     }
-    Some(Duration::from_micros(1 << (LATENCY_BUCKETS - 1)))
+    Some(Duration::from_micros(bucket_upper_bound_micros(
+        LATENCY_BUCKETS - 1,
+    )))
 }
 
 /// A point-in-time copy of the v2 transport's counters.
 ///
 /// Counters are totals since the stream was built. Take two snapshots to get a rate. Latency
-/// percentiles are upper bounds from a power-of-two histogram over the stream's whole life.
+/// percentiles cover the stream's whole life and come from a histogram: each is the upper edge
+/// of its bucket, at most 1/16 above the true value.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub struct WriteStreamMetricsSnapshot {
@@ -172,15 +222,56 @@ mod tests {
     use super::*;
 
     #[test]
-    fn latency_buckets_are_powers_of_two_micros() {
+    fn small_latencies_have_a_bucket_per_microsecond() {
         assert_eq!(latency_bucket(Duration::ZERO), 0);
         assert_eq!(latency_bucket(Duration::from_micros(1)), 1);
-        assert_eq!(latency_bucket(Duration::from_micros(1023)), 10);
-        assert_eq!(latency_bucket(Duration::from_micros(1024)), 11);
+        assert_eq!(latency_bucket(Duration::from_micros(15)), 15);
+        assert_eq!(latency_bucket(Duration::from_micros(16)), 16);
+        assert_eq!(bucket_upper_bound_micros(0), 1);
+        assert_eq!(bucket_upper_bound_micros(15), 16);
+        assert_eq!(bucket_upper_bound_micros(16), 17);
+    }
+
+    #[test]
+    fn every_latency_falls_inside_its_bucket_and_within_a_sixteenth_of_its_bound() {
+        let mut micros = 1u64;
+        while micros < 1 << MAX_LATENCY_BITS {
+            for value in [micros, micros + micros / 3, micros * 2 - 1] {
+                let bucket = latency_bucket(Duration::from_micros(value));
+                let upper = bucket_upper_bound_micros(bucket);
+                assert!(value < upper, "{value} µs is not below its bound {upper}");
+                let lower = if bucket == 0 {
+                    0
+                } else {
+                    bucket_upper_bound_micros(bucket - 1)
+                };
+                assert!(
+                    value >= lower,
+                    "{value} µs is below its bucket's start {lower}"
+                );
+                assert!(
+                    (upper - value) * 16 <= value.max(16),
+                    "{value} µs is reported as {upper}"
+                );
+            }
+            micros *= 2;
+        }
+    }
+
+    #[test]
+    fn buckets_are_contiguous_and_the_last_is_open_ended() {
+        for bucket in 1..LATENCY_BUCKETS {
+            assert!(bucket_upper_bound_micros(bucket) > bucket_upper_bound_micros(bucket - 1));
+        }
         assert_eq!(
-            latency_bucket(Duration::from_secs(3600)),
+            bucket_upper_bound_micros(LATENCY_BUCKETS - 1),
+            1 << MAX_LATENCY_BITS
+        );
+        assert_eq!(
+            latency_bucket(Duration::from_secs(24 * 3600)),
             LATENCY_BUCKETS - 1
         );
+        assert_eq!(latency_bucket(Duration::MAX), LATENCY_BUCKETS - 1);
     }
 
     #[test]
@@ -188,17 +279,25 @@ mod tests {
         let metrics = WriteStreamMetrics::default();
         assert_eq!(metrics.snapshot(0).ack_latency_p50, None);
 
-        for _ in 0..99 {
-            metrics.chunk_acked(10, 100, Duration::from_micros(900));
+        for _ in 0..98 {
+            metrics.chunk_acked(10, 100, Duration::from_millis(114));
         }
-        metrics.chunk_acked(10, 100, Duration::from_millis(500));
+        metrics.chunk_acked(10, 100, Duration::from_millis(200));
+        metrics.chunk_acked(10, 100, Duration::from_millis(200));
 
         let snapshot = metrics.snapshot(42);
         assert_eq!(snapshot.messages_acked, 100);
         assert_eq!(snapshot.points_acked, 1_000);
         assert_eq!(snapshot.in_flight_bytes, 42);
-        assert_eq!(snapshot.ack_latency_p50, Some(Duration::from_micros(1024)));
-        assert_eq!(snapshot.ack_latency_p99, Some(Duration::from_micros(1024)));
+        // 114 ms sits in the bucket [110.592 ms, 114.688 ms), 200 ms in [196.608, 204.8).
+        assert_eq!(
+            snapshot.ack_latency_p50,
+            Some(Duration::from_micros(114_688))
+        );
+        assert_eq!(
+            snapshot.ack_latency_p99,
+            Some(Duration::from_micros(204_800))
+        );
     }
 
     #[test]

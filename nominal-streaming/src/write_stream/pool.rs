@@ -235,6 +235,7 @@ mod tests {
                     stream_index,
                     proto: Schema::default(),
                     encoded_len: 0,
+                    refusal: Default::default(),
                 }),
                 points,
             }],

@@ -143,6 +143,7 @@ pub(crate) fn schema_entry(
         },
         stream_index: 0,
         encoded_len: proto.encoded_len(),
+        refusal: Default::default(),
         proto,
     })
 }

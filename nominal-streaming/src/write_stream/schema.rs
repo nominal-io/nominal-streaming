@@ -235,6 +235,7 @@ impl State {
             stream_index,
             proto,
             encoded_len,
+            refusal: Default::default(),
         }))
     }
 

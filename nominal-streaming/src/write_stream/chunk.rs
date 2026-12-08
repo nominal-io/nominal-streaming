@@ -1571,6 +1571,7 @@ mod tests {
             stream_index: 0,
             proto: Schema::default(),
             encoded_len: 0,
+            refusal: Default::default(),
         })
     }
 

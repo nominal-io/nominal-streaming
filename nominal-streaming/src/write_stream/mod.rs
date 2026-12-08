@@ -51,6 +51,7 @@ use std::fmt;
 use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use bytes::BufMut;
@@ -134,7 +135,7 @@ pub enum WriteStreamCompression {
 pub struct WriteStreamOpts {
     /// Number of `WriteStream` calls kept open (K). The server writes one message at a time per
     /// stream, so throughput scales with this. Each open stream counts as an in-flight request
-    /// on the server for its whole life, so keep it modest. Must be greater than zero.
+    /// on the server for its whole life, so keep it modest. Must be between 1 and 64.
     pub streams: usize,
     /// Messages sent but not yet answered, per stream (W). Two or more hides the round trip.
     /// Must be greater than zero.
@@ -147,13 +148,16 @@ pub struct WriteStreamOpts {
     /// bytes. `push()` blocks once it is full.
     pub max_in_flight_bytes: usize,
     /// How long the oldest unanswered message may wait before its stream is treated as dead,
-    /// cancelled and replayed on a new one.
+    /// cancelled and replayed on a new one. The wait includes the time to upload the message,
+    /// so keep it well above what one chunk takes on the slowest link. At least 1 ms.
     pub liveness_timeout: Duration,
     /// First delay before reconnecting after a failed stream. Doubles up to
-    /// `reconnect_backoff_max`. A stream that ends after making progress reconnects immediately.
+    /// `reconnect_backoff_max`. A stream that ends after the server accepted something on it
+    /// reconnects immediately. At least 1 ms.
     pub reconnect_backoff_initial: Duration,
+    /// Longest delay between reconnects. Not below `reconnect_backoff_initial`.
     pub reconnect_backoff_max: Duration,
-    /// Timeout for establishing the connection.
+    /// Timeout for establishing the connection. At least 1 ms.
     pub connect_timeout: Duration,
     pub compression: WriteStreamCompression,
 }
@@ -221,6 +225,9 @@ impl WriteStreamOpts {
         if self.streams == 0 {
             return Err("write_stream.streams must be greater than zero");
         }
+        if self.streams > MAX_STREAMS {
+            return Err("write_stream.streams must not exceed 64");
+        }
         if self.max_in_flight_messages == 0 {
             return Err("write_stream.max_in_flight_messages must be greater than zero");
         }
@@ -232,6 +239,22 @@ impl WriteStreamOpts {
         }
         if self.max_in_flight_bytes == 0 {
             return Err("write_stream.max_in_flight_bytes must be greater than zero");
+        }
+        // A zero here is not a fast setting, it is a stream that can never deliver: every call
+        // is cancelled as soon as a message is in flight, or reconnects without ever waiting.
+        if self.liveness_timeout < MIN_DURATION {
+            return Err("write_stream.liveness_timeout must be at least 1 ms");
+        }
+        if self.reconnect_backoff_initial < MIN_DURATION {
+            return Err("write_stream.reconnect_backoff_initial must be at least 1 ms");
+        }
+        if self.reconnect_backoff_max < self.reconnect_backoff_initial {
+            return Err(
+                "write_stream.reconnect_backoff_max must not be below reconnect_backoff_initial",
+            );
+        }
+        if self.connect_timeout < MIN_DURATION {
+            return Err("write_stream.connect_timeout must be at least 1 ms");
         }
         Ok(())
     }
@@ -302,6 +325,12 @@ pub(crate) const MAX_SCHEMAS_PER_STREAM: usize = 1000;
 /// Encoded schema bytes one stream may declare over its life.
 pub(crate) const MAX_SCHEMA_BYTES_PER_STREAM: usize = 8 * 1024 * 1024;
 
+/// The most streams one pool may open. All of a pool's calls share one HTTP/2 connection, and
+/// an ingress caps the calls open on a connection (nginx defaults to 128).
+pub(crate) const MAX_STREAMS: usize = 64;
+/// The shortest timeout or backoff the options accept.
+const MIN_DURATION: Duration = Duration::from_millis(1);
+
 // ---------------------------------------------------------------------------------------------
 // Contract between the chunk builder, the pool and the sessions.
 // ---------------------------------------------------------------------------------------------
@@ -330,6 +359,25 @@ pub(crate) struct SchemaEntry {
     pub proto: Schema,
     /// `proto.encoded_len()`, counted against the stream's schema byte budget.
     pub encoded_len: usize,
+    /// Set once the server has refused this schema for good. See [`SchemaEntry::refuse`].
+    pub refusal: OnceLock<String>,
+}
+
+impl SchemaEntry {
+    /// Records that the server refused this schema's declaration, and that asking again will
+    /// not help (the channel exists with another type, the schema is invalid).
+    ///
+    /// The session calls this when a declaration of this schema alone is refused. From then on
+    /// the chunk builder refuses the key's points before they are packed, so they no longer
+    /// take the other channels of their chunk down with them. Only the first reason is kept.
+    pub fn refuse(&self, reason: &str) {
+        let _ = self.refusal.set(reason.to_owned());
+    }
+
+    /// Why the server refused this schema for good, if it did.
+    pub fn refusal(&self) -> Option<&str> {
+        self.refusal.get().map(String::as_str)
+    }
 }
 
 /// One `ChannelData` of a built chunk.
@@ -364,6 +412,54 @@ impl BuiltChunk {
             .iter()
             .map(|c| (c.schema.key.descriptor.clone(), c.points))
             .collect()
+    }
+}
+
+/// A chunk on its way from the pool to a session.
+///
+/// A built chunk must reach [`Accounting`] exactly once, or the stream's shutdown waits for it
+/// forever. Between the pool and a session nobody is watching it: the session may stop (its
+/// task is aborted, its runtime shuts down, it panics) while a batch thread is in the middle
+/// of handing a chunk over. So the chunk travels in this wrapper. The session takes it out
+/// with [`into_chunk`](Self::into_chunk) and is responsible for it from then on. A
+/// `QueuedChunk` dropped anywhere else, such as in a queue nobody reads any more, reports its
+/// chunk as dropped.
+///
+/// For that to happen the queue itself has to be freed, so the pool lets go of a session's
+/// sender as soon as it sees the session's receiver closed.
+#[derive(Debug)]
+#[must_use = "a queued chunk is reported as dropped unless a session takes it"]
+pub(crate) struct QueuedChunk {
+    chunk: Option<BuiltChunk>,
+    accounting: Arc<Accounting>,
+}
+
+impl QueuedChunk {
+    pub fn new(chunk: BuiltChunk, accounting: Arc<Accounting>) -> Self {
+        Self {
+            chunk: Some(chunk),
+            accounting,
+        }
+    }
+
+    /// Takes the chunk out. The caller now owes [`Accounting`] its resolution.
+    pub fn into_chunk(mut self) -> BuiltChunk {
+        self.chunk
+            .take()
+            .expect("the chunk is only taken by into_chunk or drop")
+    }
+}
+
+impl Drop for QueuedChunk {
+    fn drop(&mut self) {
+        if let Some(chunk) = self.chunk.take() {
+            self.accounting.chunk_dropped(
+                &chunk,
+                &WriteStreamError::StreamEnded(
+                    "the stream's task stopped before it took the chunk".to_string(),
+                ),
+            );
+        }
     }
 }
 
@@ -475,6 +571,50 @@ mod contract_tests {
             .with_streams(0)
             .validate()
             .is_err());
+    }
+
+    #[test]
+    fn options_that_could_never_deliver_are_refused() {
+        let ms = Duration::from_millis;
+        let refused = [
+            WriteStreamOpts::default().with_streams(MAX_STREAMS + 1),
+            WriteStreamOpts::default().with_liveness_timeout(Duration::ZERO),
+            WriteStreamOpts::default().with_reconnect_backoff(Duration::ZERO, ms(10)),
+            WriteStreamOpts::default().with_reconnect_backoff(ms(10), ms(9)),
+            WriteStreamOpts::default().with_connect_timeout(Duration::ZERO),
+        ];
+        for opts in refused {
+            assert!(opts.validate().is_err(), "{opts:?} should be refused");
+        }
+
+        let accepted = [
+            WriteStreamOpts::default().with_streams(MAX_STREAMS),
+            WriteStreamOpts::default().with_liveness_timeout(ms(1)),
+            WriteStreamOpts::default().with_reconnect_backoff(ms(1), ms(1)),
+            WriteStreamOpts::default().with_connect_timeout(ms(1)),
+        ];
+        for opts in accepted {
+            assert_eq!(opts.validate(), Ok(()), "{opts:?} should be accepted");
+        }
+    }
+
+    #[test]
+    fn a_schema_keeps_the_first_reason_it_was_refused_for() {
+        let entry = SchemaEntry {
+            id: 1,
+            key: SchemaKey {
+                descriptor: ChannelDescriptor::new("a"),
+                channel_type: ChannelType::Double,
+            },
+            stream_index: 0,
+            proto: Schema::default(),
+            encoded_len: 0,
+            refusal: Default::default(),
+        };
+        assert_eq!(entry.refusal(), None);
+        entry.refuse("exists with another type");
+        entry.refuse("something else");
+        assert_eq!(entry.refusal(), Some("exists with another type"));
     }
 
     #[test]

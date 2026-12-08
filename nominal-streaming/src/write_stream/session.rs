@@ -1437,8 +1437,8 @@ mod tests {
         }
         let finished = harness.finish().await;
 
-        // 50 ms falls in the histogram bucket that ends at 2^16 microseconds.
-        let bucket = Some(Duration::from_micros(1 << 16));
+        // 50 ms falls in the histogram bucket [49.152 ms, 51.2 ms).
+        let bucket = Some(Duration::from_micros(51_200));
         assert_eq!(finished.metrics.ack_latency_p50, bucket);
         assert_eq!(finished.metrics.ack_latency_p99, bucket);
     }

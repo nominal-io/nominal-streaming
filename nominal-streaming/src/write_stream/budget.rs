@@ -5,8 +5,10 @@ use parking_lot::Mutex;
 
 /// A counting budget in bytes, shared by every stream of a pool.
 ///
-/// It covers encoded chunks from the moment they are built until they are acknowledged,
-/// rejected or dropped: queued for a stream, in flight, or waiting for replay.
+/// It covers encoded chunks from the moment the pool routes them to a stream until they are
+/// acknowledged, rejected or dropped: queued for a stream, in flight, or waiting for replay.
+/// Points still in the series buffers, and the chunks of the flush being routed, are not
+/// counted.
 ///
 /// [`acquire`](Self::acquire) blocks and is called from the batch threads, never from an async
 /// task. [`release`](Self::release) never blocks beyond a short critical section, so the stream
