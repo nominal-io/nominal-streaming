@@ -81,7 +81,14 @@ pub struct NominalStreamOpts {
     /// How long points may wait in a write buffer before the background processor flushes it.
     ///
     /// With [`Transport::V2Grpc`] it means the same: every flush is built into chunks and
-    /// handed to the stream pool.
+    /// handed to the stream pool. Each flush sends at least one chunk on every gRPC stream that
+    /// has points in it, and the server takes one message at a time per stream. When flushes
+    /// come faster than the server answers, each stream's in-flight window and queue stay full
+    /// even at a low rate: nothing is lost, but a new chunk then waits behind up to
+    /// [`max_in_flight_messages`](WriteStreamOpts::max_in_flight_messages) chunks and four more.
+    /// The transport's design document expects the server to take roughly 114 to 200 ms a
+    /// message, an estimate and not a measurement of this API. The default of 100 ms is under
+    /// that, so set 250 ms or more with this transport.
     pub max_request_delay: Duration,
     /// Requests that may wait for a dispatcher thread before `push()` blocks.
     ///
@@ -109,8 +116,8 @@ pub struct NominalStreamOpts {
     /// beyond the request metrics `track_metrics` emits itself. They are excluded from
     /// request latency measurements when `track_metrics` is enabled.
     ///
-    /// Ignored by [`Transport::V2Grpc`] along with `track_metrics`; the channels themselves are
-    /// streamed like any other.
+    /// Ignored by [`Transport::V2Grpc`] along with `track_metrics`, with the same warning in the
+    /// log; the channels themselves are streamed like any other.
     pub additional_metric_channels: Vec<String>,
     /// Program name and version at the start of the `User-Agent` header of requests from the
     /// Core consumer [`NominalDatasetStreamBuilder`] builds. See [`ProductAgent`].
@@ -127,7 +134,8 @@ pub struct NominalStreamOpts {
     /// [`NominalDatasetStreamBuilder::try_build`] returns an error for either.
     ///
     /// Only the builder reads this option. [`NominalDatasetStream::new_with_consumer`] sends
-    /// through the consumer it is given, whatever the transport.
+    /// through the consumer it is given, whatever the transport, and logs a warning when this
+    /// is [`Transport::V2Grpc`].
     pub transport: Transport,
     /// Options for [`Transport::V2Grpc`]. Ignored by the v1 transport. With the v2 transport,
     /// [`NominalDatasetStreamBuilder::try_build`] returns an error if they are out of range.

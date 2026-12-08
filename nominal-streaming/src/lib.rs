@@ -61,7 +61,7 @@ let stream = NominalDatasetStreamBuilder::new()
     .try_build()?;
 ```
 
-Its options are in [`WriteStreamOpts`](write_stream::WriteStreamOpts). The default of 4 gRPC streams holds about 3,400 channels: see [`WriteStreamOpts::streams`](write_stream::WriteStreamOpts::streams). Points that the client or the server refuses are dropped and reported through [`NominalStreamListener::on_write_stream_event`](listener::NominalStreamListener::on_write_stream_event). The guide's [Choose the transport](https://github.com/nominal-io/nominal-streaming/blob/main/docs/guides/configure.md#choose-the-transport) section lists its requirements and what it doesn't do yet. To measure what a transport sustains, run the `write_stream_bench` example: `cargo run --release --example write_stream_bench -- --help`.
+Its options are in [`WriteStreamOpts`](write_stream::WriteStreamOpts). The default of 4 gRPC streams holds about 3,400 channels: see [`WriteStreamOpts::streams`](write_stream::WriteStreamOpts::streams). The default flush delay of 100 ms is too short for this transport: see [`NominalStreamOpts::max_request_delay`](stream::NominalStreamOpts::max_request_delay). Points that the client or the server refuses are dropped and reported through [`NominalStreamListener::on_write_stream_event`](listener::NominalStreamListener::on_write_stream_event). The guide's [Choose the transport](https://github.com/nominal-io/nominal-streaming/blob/main/docs/guides/configure.md#choose-the-transport) section lists its requirements and what it doesn't do yet. To measure what a transport sustains, run the `write_stream_bench` example: `cargo run --release --example write_stream_bench -- --help`.
 
 Once we have a Stream, we can construct a Writer and send values to it:
 

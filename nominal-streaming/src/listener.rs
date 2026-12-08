@@ -21,26 +21,29 @@ pub enum WriteStreamEvent<'a> {
     ///
     /// - [`LimitExceeded`](WriteStreamError::LimitExceeded) or
     ///   [`SchemaBudgetExhausted`](WriteStreamError::SchemaBudgetExhausted): the client refused
-    ///   them before sending. Each flush of a write buffer reports one event per reason.
-    /// - [`Rejected`](WriteStreamError::Rejected): the server rejected their chunk.
+    ///   them before sending. Each flush of the write buffer reports one event per reason.
+    /// - [`Rejected`](WriteStreamError::Rejected): the server rejected their chunk, for
+    ///   anything but the token.
     /// - [`DeclarationRejected`](WriteStreamError::DeclarationRejected): the server refused a
-    ///   schema their chunk uses.
+    ///   schema their chunk uses. Once the server has refused a schema for good, the client
+    ///   refuses the channel's points before sending, with this error, on every flush.
     /// - [`PoisonMessage`](WriteStreamError::PoisonMessage): a call ended on their chunk, which
     ///   the server can't accept.
     /// - [`StreamEnded`](WriteStreamError::StreamEnded): the task of their stream stopped
     ///   before the chunk was answered.
     ///
-    /// The last four drop a whole chunk, and report every channel that has points in it.
+    /// Points the client refuses before sending are reported for their own channels only. The
+    /// other cases drop a whole chunk, and report every channel that has points in it.
     PointsDropped {
         error: &'a WriteStreamError,
         channels: &'a [(ChannelDescriptor, usize)],
     },
-    /// A call of one of the pool's streams ended abnormally: an authentication failure, no
-    /// response within the liveness timeout, an end before the server answered anything
-    /// (which includes a connection that could not be made), a status that is not routine, or
-    /// an answer out of order. This event itself loses no data: the client reconnects and
-    /// replays what was not answered. When the call ended on a chunk the server can't accept,
-    /// that chunk is reported separately as `PointsDropped`.
+    /// A call of one of the pool's streams ended abnormally: a refused token (also when the
+    /// server rejects a single message for it), no response within the liveness timeout, an
+    /// end before the server answered anything (which includes a connection that could not be
+    /// made), a status that is not routine, or an answer out of order. This event itself loses
+    /// no data: the client reconnects and replays what was not answered. When the call ended on
+    /// a chunk the server can't accept, that chunk is reported separately as `PointsDropped`.
     ///
     /// Routine ends are not reported: see [`WriteStreamError::StreamEnded`].
     StreamError {
@@ -54,9 +57,18 @@ pub trait NominalStreamListener: Send + Sync + Debug + RefUnwindSafe {
 
     fn on_success(&self, _request: &WriteRequestNominal) {}
 
-    /// Called by the v2 gRPC transport when it drops points or loses a stream.
+    /// Called by the v2 gRPC transport when it drops points, and when a call of one of its
+    /// streams ends abnormally. The v1 transport never calls it, and a routine end of a call is
+    /// not reported.
     ///
-    /// It runs on the transport's own threads and tasks, so it must not block.
+    /// It runs on the stream's batch thread and on the tasks that run the pool's streams. For
+    /// points dropped because such a task stopped, it runs on whichever thread found that out,
+    /// such as the one shutting the runtime down. It must not block: nothing more is flushed,
+    /// or sent on that stream, until it returns.
+    ///
+    /// A panic in it is caught and logged as an error. The other listeners still get the event,
+    /// and the points it reports are still accounted for, so the stream's drop does not wait
+    /// for them.
     fn on_write_stream_event(&self, _event: &WriteStreamEvent<'_>) {}
 }
 

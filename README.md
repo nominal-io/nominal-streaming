@@ -8,13 +8,14 @@ Please refer to the crate documentation at https://docs.rs/nominal-streaming/lat
 
 A stream sends points to Nominal over HTTP by default (`v1-http`). An experimental second transport, `v2-grpc`, sends them over pipelined gRPC streams, where the server answers each chunk and only unanswered chunks are sent again after a reconnect. Select it with `NominalStreamOpts::with_transport(Transport::V2Grpc)`.
 
-Before you use `v2-grpc`, know what it doesn't do yet:
+Before you use `v2-grpc`, know its limits:
 
 - It has no file fallback and no file output. Building a stream with either is an error.
-- Delivery is at-least-once: a chunk that is sent again can duplicate its points.
-- Points the client or the server refuses are dropped and reported to listeners. They aren't retried or saved.
-- Its default of 4 gRPC streams holds about 3,400 channels. Set `WriteStreamOpts::with_streams` to at least your channel count divided by 850.
+- Delivery is at-least-once: a chunk that is sent again can duplicate its points. Apart from that, a channel's points arrive in the order they were written.
+- Points the client or the server refuses are dropped and reported to listeners. They aren't retried or saved. A refused token is different: nothing is dropped, and the stream keeps trying with the same token.
+- Its default of 4 gRPC streams holds about 3,400 channels. Set `WriteStreamOpts::with_streams` to at least your channel count divided by 850. It can't be more than 64.
 - Writes and `Drop` wait, without a time limit, while Nominal doesn't answer.
+- The default flush delay of 100 ms is too short for it. Set `NominalStreamOpts::with_max_request_delay` to 250 ms or more.
 
 See [Choose the transport](https://github.com/nominal-io/nominal-streaming/blob/main/docs/guides/configure.md#choose-the-transport) for its requirements, its options and the full list.
 

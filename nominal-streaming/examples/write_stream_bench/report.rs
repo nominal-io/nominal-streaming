@@ -961,8 +961,8 @@ impl Summary<'_> {
                 }
                 if v2.client_rejected_points > 0 {
                     parts.push(format!(
-                        "{} points the client refused before sending (a limit, or no room for \
-                         their schema)",
+                        "{} points the client refused before sending (a limit, no room for \
+                         their schema, or a schema the server refused for good)",
                         group(v2.client_rejected_points)
                     ));
                 }

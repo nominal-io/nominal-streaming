@@ -83,9 +83,21 @@ stream = NominalDatasetStream("<api key>", opts).with_core_consumer("<dataset ri
 
 Any other name raises a `ValueError`.
 
-With `"v2-grpc"`, closing the stream waits until Nominal Core has acknowledged everything
-written, with no time limit and no file to fall back to. While points are unacknowledged,
-`close()` blocks for as long as Core stays unreachable, and Ctrl+C does not interrupt it.
+With `"v2-grpc"`, closing the stream waits until everything written has been acknowledged
+by Nominal Core or dropped, with no time limit and no file to fall back to. While points
+are unacknowledged, `close()` blocks for as long as Core stays unreachable, and Ctrl+C does
+not interrupt it.
+
+Python selects the transport and nothing else about it, so the `"v2-grpc"` options keep
+their defaults:
+
+- The stream has 4 gRPC streams, which hold about 3,400 channels (each combination of name,
+  tags and type counts once). Points of channels beyond that are dropped and logged as errors.
+- Set `max_request_delay_secs` to 0.25 or more. The default of 0.1 flushes more often than
+  the server is expected to answer, which keeps points queued for about a second even at a
+  low rate.
+- Points the client or the server refuses are dropped. They show up only in the log, as
+  errors, so turn logging on with `enable_logging`.
 
 ## NumPy batches
 

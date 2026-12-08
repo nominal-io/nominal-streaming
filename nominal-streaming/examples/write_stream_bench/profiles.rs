@@ -154,9 +154,17 @@ pub static PROFILES: [Profile; 13] = [
         summary: "baseline data pushed 50,000 points per channel at a time, so columns are full",
         default_channels: 8,
         default_rate: 1_000_000.0,
+        // With timestamps of today, a full double column is 1.0 to 1.1 MB: 50,000 points of 20
+        // to 22 bytes, depending on how many bytes the timestamps' nanoseconds take (20.0
+        // measured at --rate max, 21.7 at a paced rate). The client fills a chunk to at most
+        // 50 MiB less 64 KiB, which is 52.4 MB, so 53 columns pass it and 56 leave a margin.
+        // They have to share one gRPC stream and one flush: channels are spread over the
+        // streams by hash, and a flush closes its chunks.
         hint: Some(
-            "for messages near the 50 MiB cap, pair with --channels 48 --max-points-per-record \
-             2400000 --max-request-delay-ms 1000 and a large --chunk-bytes",
+            "for v2-grpc chunks at the size limit (50 MiB less 64 KiB), pair with --streams 1 \
+             --channels 56 --max-points-per-record 2800000 --max-request-delay-ms 1000 \
+             --chunk-bytes 50MiB --rate max: each flush then holds 56 full columns for the one \
+             gRPC stream, 53 to 58 MiB, and its first chunk is cut at the limit",
         ),
         build: max_chunks,
     },

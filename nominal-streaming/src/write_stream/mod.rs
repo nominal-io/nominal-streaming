@@ -4,20 +4,33 @@
 //! and [`Transport::V2Grpc`]. The v1 HTTP path is unchanged and stays the default.
 //!
 //! ```text
-//! writers → series buffers ─→ chunk builder (columnar ChannelData, ≤50k values per column, byte cap)
+//! writers → one series buffer → one batch thread, which for every flush runs:
 //!                                  │
 //!                                  ▼
+//!                             chunk builder (columnar ChannelData, ≤50k values per column, byte target)
+//!                                  │  each chunk waits for the global byte budget,
+//!                                  │  then for room in its stream's queue
+//!                                  ▼
 //!                             stream pool (fixed K streams, one tonic Channel)
-//!                                  ├─ stream i: one owner task
-//!                                  │     unacknowledged FIFO: sequence number → encoded chunk (for replay)
-//!                                  │     schemas declared on this stream
+//!                                  ├─ stream i: a queue of 4 chunks, and one owner task
+//!                                  │     at most W chunks held, in the order received (for replay)
+//!                                  │     one WriteStream call at a time, opened when there is data
+//!                                  │     at most W messages unanswered on the call
+//!                                  │     schemas the server accepted on the call
 //!                                  └─ ...
-//! backpressure: push() blocks when the global in-flight byte budget is full
+//! backpressure: push() blocks while the series buffer is full. The buffer stops emptying while
+//!               the byte budget is full, or while one stream holds W chunks and has 4 queued.
 //! ```
 //!
+//! Each schema is pinned to one stream, and the v2 path has one buffer and one batch thread
+//! where v1 has two of each. So a channel's points reach the server in the order they were
+//! written, except that a replay after a reconnect can repeat points: delivery is
+//! at-least-once.
+//!
 //! This is a first pass. It has a fixed number of streams, one pool per
-//! [`NominalDatasetStream`](crate::stream::NominalDatasetStream), no file fallback, a static
-//! token, and dropping the stream waits for every message to be acknowledged.
+//! [`NominalDatasetStream`](crate::stream::NominalDatasetStream), no file fallback and a static
+//! token. Points the client or the server refuses are dropped and reported to listeners.
+//! Dropping the stream waits, without a deadline, until every point is acknowledged or dropped.
 //!
 //! # Module map
 //!
@@ -28,7 +41,8 @@
 //! | `limits` | The per-field limits channel-writer validates, checked on the client |
 //! | `session` | The owner task of one stream: window, acks, declarations, reconnect and replay |
 //! | `transport` | The tonic channel: TLS, endpoint, bearer token, the raw-bytes codec |
-//! | `pool` | K sessions, routing chunks to their stream, the global byte budget |
+//! | `pool` | K sessions and their queues, routing chunks to their stream |
+//! | `budget` | The global byte budget for chunks that are built and not resolved yet |
 //! | `accounting` | What happens to points when they leave the pipeline |
 //! | `metrics` | Counters and the ack-latency histogram |
 
@@ -163,8 +177,8 @@ pub struct WriteStreamOpts {
     /// holds at most 1000 schemas, or 8 MiB of schema data. A schema is never freed: not by a
     /// reconnect, and not when its channel goes quiet. The hash does not fill the streams
     /// evenly, so set this to at least the number of schemas divided by 850, rounded up. The
-    /// default of 4 is enough for about 3400 schemas. One stream alone holds exactly 1000.
-    /// Points of a channel that does not fit are dropped with
+    /// default of 4 is enough for about 3400 schemas, and the most, 64, for about 54,000. One
+    /// stream alone holds exactly 1000. Points of a channel that does not fit are dropped with
     /// [`WriteStreamError::SchemaBudgetExhausted`].
     pub streams: usize,
     /// Messages sent but not yet answered, per stream (W). Schema declarations count as well as
@@ -174,8 +188,13 @@ pub struct WriteStreamOpts {
     pub max_in_flight_messages: usize,
     /// Target size of one encoded `WriteChunk`, in bytes before compression. A chunk is closed
     /// when the next point would take it past this size. It is also closed when one channel has
-    /// 50,000 values in it and at the end of every flush of a write buffer, so chunks are often
-    /// smaller. A single point larger than the target is sent in a chunk of its own.
+    /// 50,000 values in it and at the end of every flush of the write buffer, so chunks are
+    /// often smaller. A single point larger than the target is sent in a chunk of its own.
+    ///
+    /// Every flush therefore sends at least one chunk on each stream that has points in it,
+    /// however few. See
+    /// [`NominalStreamOpts::max_request_delay`](crate::stream::NominalStreamOpts::max_request_delay)
+    /// for what that means for the flush delay.
     ///
     /// Must be greater than zero and at most the server's 50 MiB message cap. No chunk is filled
     /// past 64 KiB below that cap. Keep it well below the cap: the server acks a message only
@@ -184,12 +203,14 @@ pub struct WriteStreamOpts {
     /// Global budget for encoded chunks that are not answered yet, in bytes before compression:
     /// queued for a stream, in flight or waiting for replay. Must be greater than zero.
     ///
-    /// While it is full no more chunks are queued, the write buffers fill, and then `push()`
+    /// While it is full no more chunks are queued, the write buffer fills, and then `push()`
     /// blocks. A chunk larger than the whole budget is admitted once the budget is empty.
     ///
     /// `push()` can also block with room left here. A stream that is not sending holds
     /// `max_in_flight_messages` chunks and four more in its queue, and the next chunk for it
-    /// blocks the flush for every channel, whatever stream the channel is pinned to.
+    /// blocks the flush for every channel, whatever stream the channel is pinned to. From then
+    /// on no stream gets new data until that stream recovers, or its liveness timeout fires and
+    /// replaces the stalled call. The other streams send what they already hold and run dry.
     pub max_in_flight_bytes: usize,
     /// How long the oldest unanswered message of a stream may wait, counted from when it was
     /// sent or from the stream's last answer, whichever is later. After that the call is
@@ -197,10 +218,17 @@ pub struct WriteStreamOpts {
     /// wait includes the time to upload the message, so keep it well above what one chunk
     /// takes on the slowest link. At least 1 ms.
     pub liveness_timeout: Duration,
-    /// First delay before a new call replaces one on which the server accepted nothing. It
-    /// doubles with each such call in a row, up to `reconnect_backoff_max`. After a call on
-    /// which the server accepted something the new call opens immediately, unless the call
-    /// ended on an authentication failure, which always waits. At least 1 ms.
+    /// The first delay before a new call replaces one that ended. At least 1 ms.
+    ///
+    /// The new call opens at once only after a call on which the server accepted a chunk, and
+    /// which did not end on a message the server can't accept
+    /// ([`WriteStreamError::PoisonMessage`]) or on a refused token ([`WriteStreamError::Auth`]).
+    /// An accepted schema declaration does not count as a chunk, and neither does a rejected
+    /// chunk.
+    ///
+    /// After every other call the stream waits: this long the first time, and twice as long
+    /// each time after that, up to `reconnect_backoff_max`. The delay goes back to this value
+    /// when the server next accepts a chunk.
     pub reconnect_backoff_initial: Duration,
     /// The longest delay between two calls. Not below `reconnect_backoff_initial`.
     pub reconnect_backoff_max: Duration,
@@ -229,7 +257,7 @@ impl Default for WriteStreamOpts {
 
 impl WriteStreamOpts {
     /// Sets [`streams`](Self::streams): how many streams the pool has, which also bounds how
-    /// many channels it can hold. Zero is an error when the stream is built.
+    /// many channels it can hold. Zero, or more than 64, is an error when the stream is built.
     pub fn with_streams(mut self, streams: usize) -> Self {
         self.streams = streams;
         self
@@ -257,15 +285,16 @@ impl WriteStreamOpts {
     }
 
     /// Sets [`liveness_timeout`](Self::liveness_timeout): how long a stream's oldest unanswered
-    /// message may wait before its call is replaced.
+    /// message may wait before its call is replaced. Less than 1 ms is an error when the stream
+    /// is built.
     pub fn with_liveness_timeout(mut self, liveness_timeout: Duration) -> Self {
         self.liveness_timeout = liveness_timeout;
         self
     }
 
     /// Sets [`reconnect_backoff_initial`](Self::reconnect_backoff_initial) and
-    /// [`reconnect_backoff_max`](Self::reconnect_backoff_max). An `initial` above `max` is held
-    /// to `max`.
+    /// [`reconnect_backoff_max`](Self::reconnect_backoff_max). An `initial` under 1 ms, or a
+    /// `max` under `initial`, is an error when the stream is built.
     pub fn with_reconnect_backoff(mut self, initial: Duration, max: Duration) -> Self {
         self.reconnect_backoff_initial = initial;
         self.reconnect_backoff_max = max;
@@ -273,6 +302,7 @@ impl WriteStreamOpts {
     }
 
     /// Sets [`connect_timeout`](Self::connect_timeout): the limit on one attempt to connect.
+    /// Less than 1 ms is an error when the stream is built.
     pub fn with_connect_timeout(mut self, connect_timeout: Duration) -> Self {
         self.connect_timeout = connect_timeout;
         self
@@ -359,26 +389,54 @@ pub enum WriteStreamError {
         schemas: usize,
         schema_bytes: usize,
     },
-    /// The server answered a chunk with `Rejected`. The whole chunk is dropped, whatever the
-    /// status code, and is not sent again.
+    /// The server answered a chunk with `Rejected`, and a status other than `UNAUTHENTICATED`
+    /// or `PERMISSION_DENIED`. The whole chunk is dropped, whatever that status is, and is not
+    /// sent again.
+    ///
+    /// A `Rejected` with one of those two codes is about the token and drops nothing: see
+    /// [`Auth`](Self::Auth).
     #[error("the server rejected a chunk: {0}")]
     Rejected(String),
     /// The server refused a schema: it answered the declaration of that one schema with
-    /// `Rejected`, or ended the call on it. Every chunk the stream holds at that moment that
-    /// uses the schema is dropped. A chunk that arrives later declares the schema again.
+    /// `Rejected`, or ended the call on it.
+    ///
+    /// Every chunk the stream holds at that moment that uses the schema is dropped, with the
+    /// points of every channel in it. What happens next depends on the status:
+    ///
+    /// - `UNAVAILABLE`, `INTERNAL`, `UNKNOWN`, `DEADLINE_EXCEEDED`, `RESOURCE_EXHAUSTED`,
+    ///   `ABORTED`, `CANCELLED`, or no status at all: the server could not take the schema just
+    ///   now. A chunk that arrives later declares it again.
+    /// - Any other status, and a call that ended on the declaration with `INVALID_ARGUMENT`:
+    ///   the server's verdict on the schema itself, such as a channel that exists with another
+    ///   type. The schema is refused for the life of the
+    ///   [`NominalDatasetStream`](crate::stream::NominalDatasetStream) and never declared
+    ///   again. Chunks already built with it are dropped whole as they reach their stream.
+    ///   From the next flush on, the channel's points are dropped on the client before they
+    ///   are built into a chunk, with this error and on every flush. The points of other
+    ///   channels are then no longer dropped with them.
+    ///
+    /// `UNAUTHENTICATED` and `PERMISSION_DENIED` refuse no schema: see [`Auth`](Self::Auth).
     ///
     /// A refused declaration of several schemas drops nothing: its schemas are declared again
     /// one per message, to find the one the server refuses.
     #[error("the server rejected a schema declaration: {0}")]
     DeclarationRejected(String),
     /// A call ended on a chunk the server will never accept: with `INVALID_ARGUMENT`, or with
-    /// `RESOURCE_EXHAUSTED` and a description that says the message was too large. The oldest
-    /// unanswered chunk is dropped and not replayed. The rest are.
+    /// `RESOURCE_EXHAUSTED` and a gRPC runtime's own words for an oversized message, which are
+    /// a description that contains `message exceeds maximum size` or `received message larger
+    /// than max`. The oldest unanswered chunk is dropped and not replayed. The rest are, on a
+    /// new call that always waits for the reconnect backoff first.
+    ///
+    /// A `RESOURCE_EXHAUSTED` in any other words drops nothing: see
+    /// [`StreamEnded`](Self::StreamEnded). When the oldest unanswered message is a schema
+    /// declaration and not a chunk, its schema is refused instead: see
+    /// [`DeclarationRejected`](Self::DeclarationRejected).
     #[error("the stream ended on a message the server can't accept, so it was dropped: {0}")]
     PoisonMessage(String),
-    /// A call ended with `UNAUTHENTICATED` or `PERMISSION_DENIED`. The token is fixed, so the
-    /// stream reconnects with the same one, and always waits for the backoff first. Nothing is
-    /// dropped.
+    /// The server refused the token: a call ended with `UNAUTHENTICATED` or `PERMISSION_DENIED`,
+    /// or the server answered a message with `Rejected` and one of those codes, which ends the
+    /// call the same way. Nothing is dropped. The token is fixed, so the stream reconnects with
+    /// the same one, always after the reconnect backoff, and replays everything unanswered.
     #[error("authentication failed: {0}")]
     Auth(String),
     /// In a [`StreamError`](crate::listener::WriteStreamEvent::StreamError): a call ended
@@ -388,8 +446,10 @@ pub enum WriteStreamError {
     /// the server answered out of order.
     ///
     /// Routine ends are not reported at all. Once the server has answered something on a call,
-    /// these are routine: `UNAVAILABLE`, `RESOURCE_EXHAUSTED` without a description about
-    /// message size (taken to be the call's maximum lifetime), and a clean close.
+    /// these are routine: `UNAVAILABLE`, a clean close, and `RESOURCE_EXHAUSTED` in any words
+    /// but a gRPC runtime's own for an oversized message (see
+    /// [`PoisonMessage`](Self::PoisonMessage)), which is taken to be the call's maximum
+    /// lifetime.
     ///
     /// In a [`PointsDropped`](crate::listener::WriteStreamEvent::PointsDropped): the task of
     /// the chunk's stream stopped, for example because its runtime shut down, so the chunk can

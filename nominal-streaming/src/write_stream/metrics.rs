@@ -77,14 +77,15 @@ impl WriteStreamMetrics {
         self.ack_latency[latency_bucket(latency)].fetch_add(1, Ordering::Relaxed);
     }
 
-    /// The server rejected a chunk, or it was dropped as the head of a failed stream.
+    /// A chunk was dropped after it was built, sent or not: the server rejected it or refused a
+    /// schema it uses, a call ended on it, or its stream's task stopped.
     pub fn chunk_dropped(&self, points: usize) {
         self.rejected_messages.fetch_add(1, Ordering::Relaxed);
         self.dropped_points
             .fetch_add(points as u64, Ordering::Relaxed);
     }
 
-    /// Points were refused on the client before being sent.
+    /// Points were refused on the client before they were built into a chunk.
     pub fn points_rejected_before_send(&self, points: usize) {
         self.client_rejected_points
             .fetch_add(points as u64, Ordering::Relaxed);
@@ -222,12 +223,15 @@ pub struct WriteStreamMetricsSnapshot {
     pub stream_errors: u64,
     /// Chunks sent again on a new call, counted every time.
     pub replayed_messages: u64,
-    /// Chunks dropped after they were built, whatever the reason: the server rejected the chunk
-    /// or a schema it uses, a call ended on it, or its stream's task stopped.
+    /// Chunks dropped after they were built, whatever the reason and whether or not they had
+    /// been sent: the server rejected the chunk or refused a schema it uses, a call ended on
+    /// it, or its stream's task stopped. A chunk the server rejected for the token is not
+    /// dropped, so it is not counted.
     pub rejected_messages: u64,
     /// Points in those chunks.
     pub dropped_points: u64,
-    /// Points refused on the client before being sent (limit checks, schema budget).
+    /// Points refused on the client before they were built into a chunk: limit checks, the
+    /// schema budget, and channels whose schema the server has refused for good.
     pub client_rejected_points: u64,
     /// `None` until a chunk has been accepted.
     pub ack_latency_p50: Option<std::time::Duration>,

@@ -1,9 +1,9 @@
 //! What happens to points when they leave the v2 pipeline.
 //!
 //! Every point pushed into a stream is counted in `unflushed_points` until it is *resolved*:
-//! accepted by the server, rejected by the server, dropped as the head of a failed stream, or
-//! refused on the client before being sent. Dropping the stream waits for that count to reach
-//! zero, so each point must be resolved exactly once, through one of the methods here.
+//! accepted by the server, dropped with its chunk, or refused on the client before being built
+//! into a chunk. Dropping the stream waits for that count to reach zero, so each point must be
+//! resolved exactly once, through one of the methods here.
 
 use std::panic::catch_unwind;
 use std::panic::AssertUnwindSafe;
@@ -55,8 +55,9 @@ impl Accounting {
         self.resolve_chunk(chunk);
     }
 
-    /// `chunk` will not reach Core: the server rejected it, its schema declaration was
-    /// rejected, or it was the head of a stream that ended on a message the server can't accept.
+    /// `chunk` will not reach Core, whether or not it was sent: the server rejected it or
+    /// refused a schema it uses, it was the head of a call that ended on a message the server
+    /// can't accept, or its stream's task stopped before the chunk was answered.
     pub fn chunk_dropped(&self, chunk: &BuiltChunk, error: &WriteStreamError) {
         self.metrics.chunk_dropped(chunk.points);
         let channels = chunk.channel_points();
@@ -67,8 +68,8 @@ impl Accounting {
         self.resolve_chunk(chunk);
     }
 
-    /// Points were refused before being built into a chunk (a limit check, or no room for the
-    /// schema). They hold no budget.
+    /// Points were refused before being built into a chunk (a limit check, no room for the
+    /// schema, or a schema the server has refused for good). They hold no budget.
     pub fn points_rejected_before_send(
         &self,
         channels: &[(ChannelDescriptor, usize)],

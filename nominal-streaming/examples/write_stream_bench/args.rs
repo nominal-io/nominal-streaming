@@ -395,14 +395,18 @@ TARGET
 TRANSPORT
     --transport <name>           v1-http or v2-grpc [default: {transport}]
     --max-points-per-record <n>  Points buffered before a flush is forced [default: {max_points}]
-    --max-request-delay-ms <ms>  Longest a point waits for a fuller batch [default: {delay_ms}]
+    --max-request-delay-ms <ms>  Longest a point waits for a fuller batch [default: {delay_ms}].
+                                 On v2-grpc use 250 or more: every flush sends at least one
+                                 chunk per gRPC stream, and a flush every {delay_ms} ms is more
+                                 often than the server is expected to answer, which keeps the
+                                 window full whatever the rate.
   v1-http only
     --dispatchers <n>            Requests sent at once [default: {dispatchers}]
     --max-buffered-requests <n>  Requests that may wait for a dispatcher [default: {buffered}]
   v2-grpc only
-    --streams <K>                gRPC streams in the pool. A channel is pinned to one of them by
-                                 a hash, and each holds at most 1,000 schemas (channel + tags +
-                                 type), so use at least schemas / 850 [default: {streams}]
+    --streams <K>                gRPC streams in the pool, 1 to 64. A channel is pinned to one of
+                                 them by a hash, and each holds at most 1,000 schemas (channel +
+                                 tags + type), so use at least schemas / 850 [default: {streams}]
     --window <W>                 Messages sent and unanswered per stream, schema declarations
                                  included [default: {window}]
     --chunk-bytes <S>            Size a chunk is closed before it would pass. Every flush also
@@ -478,10 +482,12 @@ WHAT IS REPORTED
                                  written one before the stream ended, its points are duplicated.
                   dropped        Chunks the transport built and then dropped, and their points:
                                  the server rejected the chunk or a schema it uses, a stream
-                                 ended on it, or its stream's task stopped.
+                                 ended on it, or its stream's task stopped. A chunk rejected
+                                 for the token is kept and sent again, so it isn't one.
                   refused        Points the client dropped before sending: a value or channel
-                                 over a limit, a missing or out-of-range timestamp, or no room
-                                 for the channel's schema.
+                                 over a limit, a missing or out-of-range timestamp, no room
+                                 for the channel's schema, or a schema the server has refused
+                                 for good.
     cpu, rss      Of this process: from /proc on Linux and from ps elsewhere.
     drain         After the last push: how long until every point had an answer, then how long
                   dropping the stream took.
