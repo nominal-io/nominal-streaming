@@ -5,6 +5,8 @@ use std::time::Duration;
 
 use nominal_streaming::client::ProductAgent;
 use nominal_streaming::stream::NominalStreamOpts;
+use nominal_streaming::write_stream::Transport;
+use nominal_streaming::write_stream::UnknownTransport;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
@@ -22,11 +24,17 @@ pub struct PyNominalStreamOpts {
     pub num_runtime_workers: usize,
 }
 
+/// Parse a transport name (`v1-http` or `v2-grpc`), raising `ValueError` for any other.
+fn parse_transport(name: &str) -> PyResult<Transport> {
+    name.parse()
+        .map_err(|e: UnknownTransport| PyValueError::new_err(e.to_string()))
+}
+
 impl fmt::Display for PyNominalStreamOpts {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "NominalStreamOpts(max_points_per_batch={}, max_request_delay_secs{}, max_buffered_requests={}, num_upload_workers={}, num_runtime_workers={}, base_api_url='{}', track_metrics={}, user_agent='{}')",
+            "NominalStreamOpts(max_points_per_batch={}, max_request_delay_secs{}, max_buffered_requests={}, num_upload_workers={}, num_runtime_workers={}, base_api_url='{}', track_metrics={}, user_agent='{}', transport='{}')",
             self.inner.max_points_per_record,
             self.inner.max_request_delay.as_secs_f64(),
             self.inner.max_buffered_requests,
@@ -35,6 +43,7 @@ impl fmt::Display for PyNominalStreamOpts {
             self.inner.base_api_url,
             self.inner.track_metrics,
             self.inner.user_agent,
+            self.inner.transport,
         )
     }
 }
@@ -51,7 +60,9 @@ impl PyNominalStreamOpts {
         num_runtime_workers=8,
         base_api_url="https://api.gov.nominal.io/api",
         track_metrics=false,
+        transport="v1-http",
     ))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         max_points_per_batch: usize,
         max_request_delay_secs: f64,
@@ -60,8 +71,10 @@ impl PyNominalStreamOpts {
         num_runtime_workers: usize,
         base_api_url: &str,
         track_metrics: bool,
-    ) -> Self {
-        PyNominalStreamOpts {
+        transport: &str,
+    ) -> PyResult<Self> {
+        let transport = parse_transport(transport)?;
+        Ok(PyNominalStreamOpts {
             inner: NominalStreamOpts::default()
                 .with_max_points_per_record(max_points_per_batch)
                 .with_max_request_delay(Duration::from_secs_f64(max_request_delay_secs))
@@ -69,9 +82,10 @@ impl PyNominalStreamOpts {
                 .with_request_dispatcher_tasks(num_upload_workers)
                 .with_base_api_url(base_api_url)
                 .with_track_metrics(track_metrics)
-                .with_additional_metric_channels(DICT_METRIC_CHANNELS),
+                .with_additional_metric_channels(DICT_METRIC_CHANNELS)
+                .with_transport(transport),
             num_runtime_workers,
-        }
+        })
     }
 
     #[getter]
@@ -167,6 +181,21 @@ impl PyNominalStreamOpts {
         let agent =
             ProductAgent::new(name, version).map_err(|e| PyValueError::new_err(e.to_string()))?;
         slf.inner.user_agent = agent;
+        Ok(slf)
+    }
+
+    /// The transport of the Core path: `v1-http` (default) or `v2-grpc`.
+    #[getter]
+    fn transport(&self) -> &'static str {
+        self.inner.transport.as_str()
+    }
+
+    /// Pick the transport of the Core path by name, leaving it unchanged if the name is unknown.
+    fn with_transport<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        name: &str,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        slf.inner.transport = parse_transport(name)?;
         Ok(slf)
     }
 

@@ -43,6 +43,7 @@ class PyNominalStreamOpts:
         num_runtime_workers: int = 8,
         base_api_url: str = "https://api.gov.nominal.io/api",
         track_metrics: bool = False,
+        transport: str = "v1-http",
     ) -> None:
         """Initialize a PyNominalStreamOpts instance.
 
@@ -55,6 +56,11 @@ class PyNominalStreamOpts:
             num_runtime_workers: Number of runtime worker threads for concurrent processing.
             track_metrics: Emit runtime metric channels; disabled by default.
             base_api_url: Base URL of the Nominal API endpoint to stream data to.
+            transport: How points are sent to Nominal: `"v1-http"` (default) or `"v2-grpc"`
+                (experimental). See `with_transport`.
+
+        Raises:
+            ValueError: If `transport` is not `"v1-http"` or `"v2-grpc"`.
         """
 
     @property
@@ -255,6 +261,44 @@ class PyNominalStreamOpts:
             'nominal-python/1.2.0'
         """
 
+    @property
+    def transport(self) -> str:
+        """How points are sent to Nominal: `"v1-http"` or `"v2-grpc"`.
+
+        Returns:
+            The name of the configured transport. See `with_transport` for what each one does.
+
+        Example:
+            >>> PyNominalStreamOpts().transport
+            'v1-http'
+        """
+
+    def with_transport(self, name: str) -> Self:
+        """Set how points are sent to Nominal.
+
+        `"v1-http"`, the default, sends HTTP requests and works wherever HTTPS does.
+
+        `"v2-grpc"` is experimental. It uses the channel-writer v2 `WriteStream` gRPC API,
+        so it needs gRPC (HTTP/2) reachability to the API host. It cannot be combined with
+        a file fallback (`with_file_fallback`) or file output (`to_file`) yet: a stream
+        configured with either fails at `open()`.
+
+        Args:
+            name: `"v1-http"` or `"v2-grpc"`.
+
+        Returns:
+            The updated instance for fluent chaining.
+
+        Raises:
+            ValueError: If the name is not `"v1-http"` or `"v2-grpc"`. The configured
+                transport is left unchanged.
+
+        Example:
+            >>> opts = PyNominalStreamOpts().with_transport("v2-grpc")
+            >>> opts.transport
+            'v2-grpc'
+        """
+
     def __repr__(self) -> str:
         """Return a developer-friendly string representation of this configuration."""
 
@@ -332,7 +376,8 @@ class PyNominalDatasetStream:
 
         Configure before `open()`. Can be combined with `with_core_consumer`
         to write to both destinations, but not with both a core consumer and
-        `with_file_fallback`. Invalid target combinations fail at `open()`.
+        `with_file_fallback`, and not with the experimental `"v2-grpc"`
+        transport. Invalid target combinations fail at `open()`.
 
         Args:
             path: Destination file path.
@@ -349,7 +394,8 @@ class PyNominalDatasetStream:
         a request first fails. The stream's start time (UTC) is appended to
         the file name, so each run writes to its own file: `fallback.avro`
         becomes `fallback_20260101_120000.avro`. Configuring all three of
-        core, file, and fallback destinations fails at `open()`.
+        core, file, and fallback destinations fails at `open()`, as does a
+        fallback with the experimental `"v2-grpc"` transport.
 
         Args:
             path: Fallback file path.
@@ -364,7 +410,8 @@ class PyNominalDatasetStream:
         NOTE: Safe to call multiple times; subsequent calls are no-ops.
 
         Raises:
-            RuntimeError: If targets or worker counts are invalid, or runtime startup fails.
+            RuntimeError: If targets or worker counts are invalid, the transport cannot be
+                used with the configured targets, or runtime startup fails.
         """
 
     def close(self) -> None:

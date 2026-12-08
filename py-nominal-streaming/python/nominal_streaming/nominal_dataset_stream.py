@@ -112,6 +112,7 @@ class NominalDatasetStream:
         num_upload_workers: int = 8,
         num_runtime_workers: int = 8,
         track_metrics: bool = False,
+        transport: str = "v1-http",
     ) -> Self:
         """Factory constructor to build a NominalDatasetStream using optional overrides for configuration options
 
@@ -130,7 +131,13 @@ class NominalDatasetStream:
             track_metrics: Emit runtime metric channels; disabled by default.
             num_runtime_workers: Overrides the default number of runtime worker threads
                 NOTE: must be set as high as the number of upload workers.
+            transport: How points are sent to Nominal: "v1-http" (default) or "v2-grpc".
+                NOTE: "v2-grpc" is experimental. It uses the channel-writer v2 `WriteStream` gRPC API, so it
+                needs gRPC (HTTP/2) reachability to the API host, and it cannot be combined with a file
+                fallback (`with_file_fallback`) or file output (`to_file`) yet.
 
+        Raises:
+            ValueError: If `transport` is not "v1-http" or "v2-grpc".
         """
         opts = PyNominalStreamOpts(
             max_points_per_batch=max_points_per_batch,
@@ -140,6 +147,7 @@ class NominalDatasetStream:
             num_runtime_workers=num_runtime_workers,
             base_api_url=base_api_url,
             track_metrics=track_metrics,
+            transport=transport,
         )
         return cls(auth_header, opts)
 
@@ -182,6 +190,8 @@ class NominalDatasetStream:
                     timestamps = record["timestamps"]
                     values = record["values"]
             ```
+
+        NOTE: not supported with the experimental "v2-grpc" transport yet; `open()` raises a RuntimeError.
         """
         self._impl = self._impl.to_file(path)
         return self
@@ -205,6 +215,8 @@ class NominalDatasetStream:
                     timestamps = record["timestamps"]
                     values = record["values"]
             ```
+
+        NOTE: not supported with the experimental "v2-grpc" transport yet; `open()` raises a RuntimeError.
         """
         self._impl = self._impl.with_file_fallback(path)
         return self
@@ -216,6 +228,10 @@ class NominalDatasetStream:
               This is restored upon exit. The handler is only installed when
               running in the main thread; in worker threads, the stream still
               functions but Ctrl+C will not trigger graceful cancellation.
+
+        Raises:
+            RuntimeError: If the stream is already open, or its configuration is rejected: no target,
+                an unsupported combination of targets and transport, or invalid options.
         """
         if self._opened:
             raise RuntimeError("Stream already opened!")

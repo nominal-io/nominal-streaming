@@ -64,6 +64,24 @@ Enable `PyNominalStreamOpts(track_metrics=True)` (or pass `track_metrics=True` t
 `NominalDatasetStream.create`) to emit dictionary enqueue staleness and Core
 request latency metrics. Metrics are disabled by default.
 
+### Transport
+
+`PyNominalStreamOpts(transport=...)` (or `.with_transport(...)`, or the `transport`
+argument of `NominalDatasetStream.create`) picks how points are sent to Nominal Core:
+
+- `"v1-http"` (default) sends HTTP requests, and works wherever HTTPS does.
+- `"v2-grpc"` is experimental. It uses the channel-writer v2 `WriteStream` gRPC API, so it
+  needs gRPC (HTTP/2) reachability to the API host. It cannot be combined with a file
+  fallback (`with_file_fallback`) or file output (`to_file`) yet: `open()` raises a
+  `RuntimeError` for a stream configured with either.
+
+```python
+opts = PyNominalStreamOpts(transport="v2-grpc")
+stream = NominalDatasetStream("<api key>", opts).with_core_consumer("<dataset rid>")
+```
+
+Any other name raises a `ValueError`.
+
 ## NumPy batches
 
 NumPy is optional: install `nominal-streaming[numpy]`, or use the NumPy installation
