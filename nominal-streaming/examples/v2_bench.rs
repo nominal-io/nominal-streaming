@@ -7,6 +7,10 @@
 //!   `cargo run --release --example v2_bench -- --live --transport v2-grpc --profile noisy-signals --points 100000`
 
 use std::collections::HashMap;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -50,6 +54,7 @@ use nominal_api::tonic::nominal::domains::v1::axis_values;
 use nominal_api::tonic::nominal::domains::v1::AxisValues;
 use nominal_api::tonic::nominal::domains::v1::TimeAxisValues;
 use nominal_streaming::client::PRODUCTION_API_URL;
+use nominal_streaming::listener::NominalStreamListener;
 use nominal_streaming::prelude::*;
 use nominal_streaming::stream::NominalDatasetStreamBuilder;
 use nominal_streaming::types::IntoPoints;
@@ -607,13 +612,54 @@ fn run_offline_profile(profile: Profile, points: usize, seed: u64) {
     );
 }
 
-fn run_live(
-    profile: Profile,
-    points: usize,
-    seed: u64,
-    transport: StreamTransport,
-    v2_opts: V2StreamOpts,
-) {
+#[derive(Debug)]
+struct LiveErrorTracker {
+    v1_errors: AtomicU64,
+    v2_errors: AtomicU64,
+    samples: Mutex<Vec<String>>,
+}
+
+impl LiveErrorTracker {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            v1_errors: AtomicU64::new(0),
+            v2_errors: AtomicU64::new(0),
+            samples: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn total_errors(&self) -> u64 {
+        self.v1_errors.load(Ordering::Relaxed) + self.v2_errors.load(Ordering::Relaxed)
+    }
+
+    fn first_sample(&self) -> Option<String> {
+        self.samples.lock().unwrap().first().cloned()
+    }
+}
+
+impl NominalStreamListener for LiveErrorTracker {
+    fn on_error(&self, error: &dyn std::error::Error, _request: &WriteRequestNominal) {
+        self.v1_errors.fetch_add(1, Ordering::Relaxed);
+        let mut s = self.samples.lock().unwrap();
+        if s.len() < 5 {
+            s.push(format!("v1: {error}"));
+        }
+    }
+
+    fn on_v2_error(&self, err: &V2StreamError) {
+        self.v2_errors.fetch_add(1, Ordering::Relaxed);
+        let mut s = self.samples.lock().unwrap();
+        if s.len() < 5 {
+            let pts: usize = err.affected_channels.iter().map(|c| c.points).sum();
+            s.push(format!(
+                "v2 {:?} (code={:?}, pts={pts}): {}",
+                err.kind, err.status_code, err.message
+            ));
+        }
+    }
+}
+
+fn live_env() -> (BearerToken, ResourceIdentifier, String) {
     let token = BearerToken::new(
         &std::env::var("NOMINAL_TOKEN").expect("NOMINAL_TOKEN must be set for --live"),
     )
@@ -623,19 +669,33 @@ fn run_live(
     )
     .expect("invalid NOMINAL_DATASET_RID");
     let api_url = std::env::var("NOMINAL_API_URL").unwrap_or_else(|_| PRODUCTION_API_URL.into());
+    (token, dataset_rid, api_url)
+}
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("tokio runtime");
-
+#[allow(clippy::too_many_arguments)]
+fn run_live_one(
+    rt: &tokio::runtime::Runtime,
+    token: &BearerToken,
+    dataset_rid: &ResourceIdentifier,
+    api_url: &str,
+    profile: Profile,
+    points: usize,
+    seed: u64,
+    transport: StreamTransport,
+    v2_opts: &V2StreamOpts,
+) {
     let entries = generate_entries(profile, points, seed);
     let actual_points = count_points(&entries);
+    let est_raw_bytes = match transport {
+        StreamTransport::V1Http => to_v1_request(&entries).encoded_len(),
+        _ => to_v2_chunk(&entries).encoded_len(),
+    };
 
+    let tracker = LiveErrorTracker::new();
     let opts = NominalStreamOpts::default()
-        .with_base_api_url(api_url)
+        .with_base_api_url(api_url.to_string())
         .with_transport(transport)
-        .with_v2_opts(v2_opts)
+        .with_v2_opts(v2_opts.clone())
         .with_max_request_delay(if matches!(profile, Profile::TinyChunks) {
             Duration::from_millis(1)
         } else {
@@ -644,9 +704,9 @@ fn run_live(
 
     let start = Instant::now();
     let stream = NominalDatasetStreamBuilder::new()
-        .stream_to_core(token, dataset_rid, rt.handle().clone())
+        .stream_to_core(token.clone(), dataset_rid.clone(), rt.handle().clone())
         .with_options(opts)
-        .enable_logging()
+        .add_listener(tracker.clone())
         .build();
 
     for (desc, pts) in entries {
@@ -654,29 +714,387 @@ fn run_live(
     }
     stream.flush();
     let elapsed = start.elapsed();
+    let secs = elapsed.as_secs_f64().max(1e-9);
 
-    println!(
-        "Live {:?} profile={} points={} elapsed={:.3}s rate={:.0} pts/s",
-        transport,
-        profile.name(),
-        actual_points,
-        elapsed.as_secs_f64(),
-        actual_points as f64 / elapsed.as_secs_f64().max(1e-9),
-    );
     if let Some(m) = stream.v2_metrics() {
+        let b_per_pt = m.bytes_acked as f64 / m.points_acked.max(1) as f64;
+        let mib_per_s = (m.bytes_acked as f64 / (1024.0 * 1024.0)) / secs;
+        let pts_per_s = m.points_acked as f64 / secs;
+        let p50_ms = m
+            .ack_latency_p50
+            .map(|d| d.as_secs_f64() * 1000.0)
+            .unwrap_or(0.0);
+        let p99_ms = m
+            .ack_latency_p99
+            .map(|d| d.as_secs_f64() * 1000.0)
+            .unwrap_or(0.0);
         println!(
-            "v2 metrics: sent={} acked={} rejected={} chunks_acked={} reconnects={} replayed={} p50={:?} p99={:?}",
-            m.points_sent,
+            "{:<22} {:<7} {:>8} {:>8} {:>10} {:>8.2} {:>7.2} {:>9.0} {:>5} {:>4} {:>7.1} {:>7.1} {:>4}",
+            profile.name(),
+            match v2_opts.compression {
+                V2Compression::Gzip => "v2-gzip",
+                _ => "v2-none",
+            },
             m.points_acked,
             m.points_rejected,
+            m.bytes_acked,
+            b_per_pt,
+            mib_per_s,
+            pts_per_s,
             m.chunks_acked,
             m.reconnects,
-            m.replayed_chunks,
-            m.ack_latency_p50,
-            m.ack_latency_p99,
+            p50_ms,
+            p99_ms,
+            tracker.total_errors(),
+        );
+    } else {
+        let b_per_pt = est_raw_bytes as f64 / actual_points.max(1) as f64;
+        let mib_per_s = (est_raw_bytes as f64 / (1024.0 * 1024.0)) / secs;
+        let pts_per_s = actual_points as f64 / secs;
+        println!(
+            "{:<22} {:<7} {:>8} {:>8} {:>10} {:>8.2} {:>7.2} {:>9.0} {:>5} {:>4} {:>7} {:>7} {:>4}",
+            profile.name(),
+            "v1-http",
+            actual_points,
+            0,
+            est_raw_bytes,
+            b_per_pt,
+            mib_per_s,
+            pts_per_s,
+            "-",
+            "-",
+            "-",
+            "-",
+            tracker.total_errors(),
         );
     }
+    if let Some(sample) = tracker.first_sample() {
+        println!("  !! error sample ({}): {}", profile.name(), sample);
+    }
     drop(stream);
+}
+
+fn run_live(
+    profile_arg: &str,
+    points: usize,
+    seed: u64,
+    transport: StreamTransport,
+    v2_opts: V2StreamOpts,
+) {
+    let (token, dataset_rid, api_url) = live_env();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    println!(
+        "{:<22} {:<7} {:>8} {:>8} {:>10} {:>8} {:>7} {:>9} {:>5} {:>4} {:>7} {:>7} {:>4}",
+        "profile",
+        "mode",
+        "acked",
+        "rej",
+        "bytes_ack",
+        "B/pt",
+        "MiB/s",
+        "pts/s",
+        "chnk",
+        "rcnn",
+        "p50ms",
+        "p99ms",
+        "errs"
+    );
+    if profile_arg == "all" {
+        for &profile in ALL_PROFILES {
+            run_live_one(
+                &rt,
+                &token,
+                &dataset_rid,
+                &api_url,
+                profile,
+                points,
+                seed,
+                transport,
+                &v2_opts,
+            );
+        }
+    } else {
+        let profile = Profile::parse(profile_arg)
+            .unwrap_or_else(|| panic!("unknown profile {profile_arg:?}"));
+        run_live_one(
+            &rt,
+            &token,
+            &dataset_rid,
+            &api_url,
+            profile,
+            points,
+            seed,
+            transport,
+            &v2_opts,
+        );
+    }
+}
+
+/// Safe, bounded rate & concurrency sweep against a live backend.
+/// Stops immediately if any step observes server rejections or v2 errors.
+fn run_sweep(args: &HashMap<String, String>) {
+    let (token, dataset_rid, api_url) = live_env();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    let step_secs: u64 = args
+        .get("step-secs")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(5);
+    let seed: u64 = args.get("seed").and_then(|v| v.parse().ok()).unwrap_or(42);
+    let batch_size: usize = args
+        .get("batch-size")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(5_000);
+    let channels: usize = args
+        .get("channels")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8);
+
+    // Pre-generate noisy double batches across `channels` channels so generator overhead
+    // does not skew the offered-rate sweep.
+    let mut rng = SeededRng::new(seed);
+    let mut channel_descs = Vec::with_capacity(channels);
+    let mut templates: Vec<Vec<DoublePoint>> = Vec::with_capacity(channels);
+    for c in 0..channels {
+        channel_descs.push(ChannelDescriptor::new(format!("sweep_noisy_{c}")));
+        let mut walk = 1000.0_f64 + c as f64;
+        let mut pts = Vec::with_capacity(batch_size);
+        for i in 0..batch_size {
+            walk += (rng.next_f64_unit() - 0.5) * 0.01;
+            let noisy_bits = (walk.to_bits() & !0x0000_000f_ffff_ffff)
+                | (rng.next_u64() & 0x0000_000f_ffff_ffff);
+            pts.push(DoublePoint {
+                timestamp: Some(Timestamp {
+                    seconds: BASE_EPOCH_SECS + (i as i64) / 1000,
+                    nanos: ((i % 1000) * 1_000_000) as i32,
+                }),
+                value: f64::from_bits(noisy_bits),
+            });
+        }
+        templates.push(pts);
+    }
+
+    let mode = args.get("sweep").map(String::as_str).unwrap_or("both");
+
+    let run_step = |label: &str,
+                    target_pts_per_sec: Option<u64>,
+                    pool_size: usize,
+                    chunk_bytes: usize,
+                    window: usize,
+                    compression: V2Compression|
+     -> bool {
+        let tracker = LiveErrorTracker::new();
+        let v2_opts = V2StreamOpts::default()
+            .with_pool_size(pool_size)
+            .with_max_chunk_bytes(chunk_bytes)
+            .with_max_in_flight_per_stream(window)
+            .with_compression(compression)
+            .with_global_byte_budget(128 * 1024 * 1024);
+        let opts = NominalStreamOpts::default()
+            .with_base_api_url(api_url.clone())
+            .with_transport(StreamTransport::V2Grpc)
+            .with_v2_opts(v2_opts)
+            .with_max_request_delay(Duration::from_millis(50));
+
+        let stream = NominalDatasetStreamBuilder::new()
+            .stream_to_core(token.clone(), dataset_rid.clone(), rt.handle().clone())
+            .with_options(opts)
+            .add_listener(tracker.clone())
+            .build();
+
+        let step_dur = Duration::from_secs(step_secs);
+        let start = Instant::now();
+        let mut sent_pts: u64 = 0;
+        let mut iter: u64 = 0;
+        while start.elapsed() < step_dur {
+            let ch = (iter as usize) % channels;
+            let base_sec = BASE_EPOCH_SECS + 100_000 + (iter as i64) * 10;
+            let mut pts = templates[ch].clone();
+            for (idx, p) in pts.iter_mut().enumerate() {
+                p.timestamp = Some(Timestamp {
+                    seconds: base_sec + (idx as i64) / 1000,
+                    nanos: ((idx % 1000) * 1_000_000) as i32,
+                });
+            }
+            stream.enqueue(&channel_descs[ch], pts.into_points());
+            sent_pts += batch_size as u64;
+            iter += 1;
+
+            if let Some(target) = target_pts_per_sec {
+                let desired_elapsed = Duration::from_secs_f64(sent_pts as f64 / target as f64);
+                if let Some(sleep_for) = desired_elapsed.checked_sub(start.elapsed()) {
+                    if sleep_for >= Duration::from_millis(1) {
+                        std::thread::sleep(sleep_for);
+                    }
+                }
+            }
+            if tracker.total_errors() > 0 {
+                break;
+            }
+        }
+        stream.flush();
+        let total_secs = start.elapsed().as_secs_f64().max(1e-9);
+        let m = stream.v2_metrics().expect("v2 metrics");
+        let b_per_pt = m.bytes_acked as f64 / m.points_acked.max(1) as f64;
+        let mib_per_s = (m.bytes_acked as f64 / (1024.0 * 1024.0)) / total_secs;
+        let pts_per_s = m.points_acked as f64 / total_secs;
+        let p50_ms = m
+            .ack_latency_p50
+            .map(|d| d.as_secs_f64() * 1000.0)
+            .unwrap_or(0.0);
+        let p99_ms = m
+            .ack_latency_p99
+            .map(|d| d.as_secs_f64() * 1000.0)
+            .unwrap_or(0.0);
+        println!(
+            "{:<26} {:>9} {:>10} {:>6} {:>7.2} {:>7.2} {:>10.0} {:>6} {:>4} {:>7.1} {:>7.1} {:>4}",
+            label,
+            target_pts_per_sec
+                .map(|v| format!("{v}"))
+                .unwrap_or_else(|| "uncapped".into()),
+            m.points_acked,
+            m.points_rejected,
+            b_per_pt,
+            mib_per_s,
+            pts_per_s,
+            m.chunks_acked,
+            m.reconnects,
+            p50_ms,
+            p99_ms,
+            tracker.total_errors(),
+        );
+        let had_nack = m.points_rejected > 0 || m.chunks_rejected > 0 || tracker.total_errors() > 0;
+        if let Some(sample) = tracker.first_sample() {
+            println!("  !! error sample ({label}): {sample}");
+        }
+        drop(stream);
+        had_nack
+    };
+
+    println!(
+        "{:<26} {:>9} {:>10} {:>6} {:>7} {:>7} {:>10} {:>6} {:>4} {:>7} {:>7} {:>4}",
+        "step",
+        "target",
+        "acked",
+        "rej",
+        "B/pt",
+        "MiB/s",
+        "pts/s",
+        "chnk",
+        "rcnn",
+        "p50ms",
+        "p99ms",
+        "errs"
+    );
+
+    if mode == "rate" || mode == "both" {
+        for target in [
+            Some(25_000),
+            Some(100_000),
+            Some(250_000),
+            Some(500_000),
+            Some(1_000_000),
+            None,
+        ] {
+            let label = match target {
+                Some(t) => format!("K=4 S=4M none @{t}"),
+                None => "K=4 S=4M none uncapped".into(),
+            };
+            if run_step(&label, target, 4, 4 * 1024 * 1024, 4, V2Compression::None) {
+                println!("Stopping rate sweep on first nack/error.");
+                return;
+            }
+        }
+    }
+
+    if mode == "pool" || mode == "both" {
+        // Capped at K <= 16 to stay far below staging's 200/pod InflightLimitFilter.
+        let configs: &[(&str, usize, usize, usize, V2Compression)] = &[
+            (
+                "K=1  S=4M  W=4 none",
+                1,
+                4 * 1024 * 1024,
+                4,
+                V2Compression::None,
+            ),
+            (
+                "K=2  S=4M  W=4 none",
+                2,
+                4 * 1024 * 1024,
+                4,
+                V2Compression::None,
+            ),
+            (
+                "K=4  S=4M  W=4 none",
+                4,
+                4 * 1024 * 1024,
+                4,
+                V2Compression::None,
+            ),
+            (
+                "K=8  S=4M  W=4 none",
+                8,
+                4 * 1024 * 1024,
+                4,
+                V2Compression::None,
+            ),
+            (
+                "K=16 S=4M  W=4 none",
+                16,
+                4 * 1024 * 1024,
+                4,
+                V2Compression::None,
+            ),
+            (
+                "K=4  S=1M  W=4 none",
+                4,
+                1024 * 1024,
+                4,
+                V2Compression::None,
+            ),
+            (
+                "K=4  S=16M W=4 none",
+                4,
+                16 * 1024 * 1024,
+                4,
+                V2Compression::None,
+            ),
+            (
+                "K=8  S=16M W=4 none",
+                8,
+                16 * 1024 * 1024,
+                4,
+                V2Compression::None,
+            ),
+            (
+                "K=4  S=4M  W=4 gzip",
+                4,
+                4 * 1024 * 1024,
+                4,
+                V2Compression::Gzip,
+            ),
+            (
+                "K=8  S=4M  W=4 gzip",
+                8,
+                4 * 1024 * 1024,
+                4,
+                V2Compression::Gzip,
+            ),
+        ];
+        for &(label, k, s, w, comp) in configs {
+            if run_step(label, None, k, s, w, comp) {
+                println!("Stopping pool sweep on first nack/error.");
+                return;
+            }
+        }
+    }
 }
 
 fn parse_args() -> HashMap<String, String> {
@@ -703,8 +1121,12 @@ fn main() {
         .unwrap_or(50_000);
     let seed: u64 = args.get("seed").and_then(|v| v.parse().ok()).unwrap_or(42);
 
+    if args.contains_key("sweep") {
+        run_sweep(&args);
+        return;
+    }
+
     if args.contains_key("live") {
-        let profile = Profile::parse(profile_arg).unwrap_or(Profile::NoisySignals);
         let transport = match args
             .get("transport")
             .map(String::as_str)
@@ -731,7 +1153,7 @@ fn main() {
                 other => panic!("unknown --compression {other:?}; use none or gzip"),
             });
         }
-        run_live(profile, points, seed, transport, v2_opts);
+        run_live(profile_arg, points, seed, transport, v2_opts);
         return;
     }
 
