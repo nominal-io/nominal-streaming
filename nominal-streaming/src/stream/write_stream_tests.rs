@@ -391,7 +391,7 @@ fn pushed_points_are_all_acknowledged_before_drop_returns() {
         &runtime,
         &server,
         vec![recorder.clone()],
-        // Small buffers, so the points leave in many flushes from both batch processors.
+        // A small buffer, so the points leave in many flushes.
         v2_opts().with_max_points_per_record(500),
     );
     let pool = pool_of(&stream);
@@ -468,7 +468,7 @@ fn concurrent_producers_lose_no_points_under_backpressure() {
         v2_opts()
             .with_max_points_per_record(64)
             .with_max_request_delay(Duration::from_millis(1))
-            // A budget of a few chunks, so the batch processors keep running into it.
+            // A budget of a few chunks, so the batch processor keeps running into it.
             .with_write_stream_opts(WriteStreamOpts::default().with_max_in_flight_bytes(4 * 1024)),
     );
     let pool = pool_of(&stream);
@@ -599,8 +599,8 @@ fn push_blocks_on_a_full_byte_budget_and_resumes_when_the_server_answers() {
         &server,
         Vec::new(),
         v2_opts()
-            // One batch fills a buffer, so a writer has to wait once both buffers are full and
-            // both batch processors are stuck behind the budget.
+            // One batch fills the buffer, so a writer has to wait once it is full and the batch
+            // processor is stuck behind the budget.
             .with_max_points_per_record(POINTS_PER_BATCH)
             .with_max_request_delay(Duration::from_millis(1))
             .with_write_stream_opts(

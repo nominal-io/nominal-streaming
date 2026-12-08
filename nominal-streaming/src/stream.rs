@@ -37,6 +37,7 @@ use parking_lot::MutexGuard;
 use tracing::debug;
 use tracing::error;
 use tracing::info;
+use tracing::warn;
 
 use crate::client::NominalApiClients;
 use crate::client::ProductAgent;
@@ -71,9 +72,10 @@ pub struct NominalStreamOpts {
     /// Maximum submitted data points per output request. Must be greater than zero.
     /// Oversized buffers are split by the background processor.
     ///
-    /// With [`Transport::V2Grpc`] this is the capacity of each of the two write buffers, and so
-    /// still decides when a writer flushes and when `push()` has to wait for a buffer. It does
-    /// not size the messages sent: those are cut by encoded bytes, see
+    /// With [`Transport::V2Grpc`] this is the capacity of the write buffer, and so still decides
+    /// when a writer flushes and when `push()` has to wait for the buffer. There is one buffer
+    /// where v1 has two, so that a channel's points are sent in the order they were written.
+    /// It does not size the messages sent: those are cut by encoded bytes, see
     /// [`WriteStreamOpts::target_chunk_bytes`].
     pub max_points_per_record: usize,
     /// How long points may wait in a write buffer before the background processor flushes it.
@@ -99,8 +101,9 @@ pub struct NominalStreamOpts {
     /// File-only streams are unaffected.
     /// Configure manually supplied consumers separately.
     ///
-    /// These are metrics of v1 requests. [`Transport::V2Grpc`] ignores this option for now;
-    /// read [`NominalDatasetStream::write_stream_metrics`] instead.
+    /// These are metrics of v1 requests. [`Transport::V2Grpc`] ignores this option for now and
+    /// logs a warning when it is set; read [`NominalDatasetStream::write_stream_metrics`]
+    /// instead.
     pub track_metrics: bool,
     /// Channels the caller emits through the stream that carry metrics rather than data,
     /// beyond the request metrics `track_metrics` emits itself. They are excluded from
@@ -433,12 +436,6 @@ impl NominalDatasetStreamBuilder {
             .write_stream
             .validate()
             .map_err(StreamBuildError::Invalid)?;
-        if self.opts.track_metrics || !self.opts.additional_metric_channels.is_empty() {
-            debug!(
-                "track_metrics and additional_metric_channels describe v1 requests and are \
-                 ignored by the v2-grpc transport"
-            );
-        }
 
         // The channel may start its background work as it is built.
         let connector = off_runtime_workers(|| {
@@ -528,6 +525,8 @@ pub struct NominalDatasetStream {
     running: Arc<AtomicBool>,
     unflushed_points: Arc<AtomicUsize>,
     primary_buffer: Arc<SeriesBuffer>,
+    /// Takes points while the primary buffer is full, on the v1 path only. On the v2 path it
+    /// stays empty and its batch processor idle: see `when_capacity`.
     secondary_buffer: Arc<SeriesBuffer>,
     primary_handle: thread::JoinHandle<()>,
     secondary_handle: thread::JoinHandle<()>,
@@ -563,6 +562,12 @@ impl NominalDatasetStream {
         NominalDatasetStreamBuilder::new()
     }
 
+    /// Starts a stream that hands its requests to `consumer`.
+    ///
+    /// `opts.transport` and `opts.write_stream` are not used: where requests go is up to the
+    /// consumer, and a consumer takes v1 requests. Asking for [`Transport::V2Grpc`] here logs a
+    /// warning and changes nothing else. Use [`NominalDatasetStreamBuilder`] for that transport.
+    ///
     /// # Panics
     /// Panics if `opts.max_points_per_record` or `opts.request_dispatcher_tasks` is zero.
     pub fn new_with_consumer<C: WriteRequestConsumer + 'static>(
@@ -577,6 +582,14 @@ impl NominalDatasetStream {
             opts.request_dispatcher_tasks > 0,
             "request_dispatcher_tasks must be greater than zero"
         );
+        if opts.transport == Transport::V2Grpc {
+            warn!(
+                "the v2-grpc transport is ignored by NominalDatasetStream::new_with_consumer: \
+                 the stream hands v1 requests to the consumer it was given, which decides where \
+                 they go. Build the stream with NominalDatasetStreamBuilder to write over \
+                 v2-grpc."
+            );
+        }
         let (request_tx, request_rx) =
             crossbeam_channel::bounded::<(WriteRequestNominal, usize)>(opts.max_buffered_requests);
 
@@ -644,6 +657,13 @@ impl NominalDatasetStream {
         if let Err(reason) = opts.write_stream.validate() {
             panic!("{reason}");
         }
+        if opts.track_metrics || !opts.additional_metric_channels.is_empty() {
+            warn!(
+                "track_metrics and additional_metric_channels are ignored by the v2-grpc \
+                 transport: they measure v1 requests, and this transport sends none. Read \
+                 NominalDatasetStream::write_stream_metrics instead."
+            );
+        }
 
         listeners.push(Arc::new(LoggingListener));
 
@@ -669,6 +689,9 @@ impl NominalDatasetStream {
     }
 
     /// Starts the two batch processors, which move buffered points into `sink`.
+    ///
+    /// Both are started on either path. On the v2 path the secondary one never has anything to
+    /// move, and exits with the stream like the primary.
     ///
     /// The caller starts whatever takes the points from there and subtracts them from
     /// `unflushed_points`.
@@ -810,7 +833,8 @@ impl NominalDatasetStream {
         });
     }
 
-    /// Enqueues points for many channels, blocking while both buffers are full.
+    /// Enqueues points for many channels, blocking while both buffers are full (with
+    /// [`Transport::V2Grpc`], the one buffer it uses).
     ///
     /// This reserves capacity and takes the buffer lock once per batch, where the equivalent run of
     /// [`enqueue`](Self::enqueue) calls would do both once per channel. For a wide record --
@@ -866,6 +890,14 @@ impl NominalDatasetStream {
         if self.primary_buffer.has_capacity(new_count) {
             debug!("adding {} points to primary buffer", new_count);
             callback(self.primary_buffer.lock());
+        } else if self.write_stream.is_some() {
+            // The v2 path uses one buffer and one batch processor, so that flushes reach the
+            // stream pool in the order they were taken. With two, each processor waits for the
+            // pool on its own, and a later flush can get in ahead of an earlier one that holds
+            // older points of the same channel.
+            debug!("waiting for primary buffer to flush to append {new_count} points...");
+            self.primary_handle.thread().unpark();
+            self.primary_buffer.on_notify(callback);
         } else if self.secondary_buffer.has_capacity(new_count) {
             // primary buffer is definitely full
             self.primary_handle.thread().unpark();
@@ -1508,3 +1540,6 @@ mod flow_control_tests;
 
 #[cfg(test)]
 mod write_stream_tests;
+
+#[cfg(test)]
+mod ignored_options_tests;
