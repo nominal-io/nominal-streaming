@@ -42,3 +42,6 @@ zstd = { workspace = true }
 rstest = { workspace = true }
 test-log = { workspace = true }
 tempfile = { workspace = true }
+# `test-util` gives tests a paused clock, so the v2 transport's backoff and liveness timers run
+# instantly and deterministically.
+tokio = { workspace = true, features = ["test-util"] }
