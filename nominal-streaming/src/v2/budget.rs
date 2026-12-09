@@ -1,16 +1,19 @@
 //! Global byte budget with RAII permits and blocking backpressure.
 
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use parking_lot::Condvar;
 use parking_lot::Mutex;
 
-/// A thread-safe pool of bytes shared by all producers of a stream.
+/// A thread-safe pool of bytes bounding in-memory buffering for a stream.
 #[derive(Debug)]
 pub(crate) struct ByteBudget {
     used: Mutex<usize>,
     condvar: Condvar,
     capacity: usize,
+    waiters: AtomicUsize,
 }
 
 impl ByteBudget {
@@ -21,6 +24,7 @@ impl ByteBudget {
             used: Mutex::new(0),
             condvar: Condvar::new(),
             capacity,
+            waiters: AtomicUsize::new(0),
         })
     }
 
@@ -33,24 +37,52 @@ impl ByteBudget {
         *self.used.lock()
     }
 
+    /// Returns whether at least one producer is currently blocked waiting for budget.
+    pub(crate) fn has_waiters(&self) -> bool {
+        self.waiters.load(Ordering::Acquire) > 0
+    }
+
     /// Blocks until `bytes` can be reserved and returns a permit releasing them on drop.
     ///
     /// A request larger than the total capacity waits until the budget is empty, then
     /// proceeds, so it can never deadlock.
+    #[cfg(test)]
     pub(crate) fn acquire_blocking(self: &Arc<Self>, bytes: usize) -> BudgetPermit {
+        self.acquire_blocking_with_wake(bytes, || {})
+    }
+
+    /// Like [`Self::acquire_blocking`], invoking `on_wait` whenever the caller is about to park
+    /// on the budget so the owning stream task can wake up and relieve stall pressure.
+    pub(crate) fn acquire_blocking_with_wake(
+        self: &Arc<Self>,
+        bytes: usize,
+        on_wait: impl Fn(),
+    ) -> BudgetPermit {
         if bytes == 0 {
             return BudgetPermit {
                 budget: Arc::clone(self),
                 bytes: 0,
             };
         }
-        let mut used = self.used.lock();
-        if bytes <= self.capacity {
-            while *used + bytes > self.capacity {
-                self.condvar.wait(&mut used);
+        let needs_wait = |used: usize| {
+            if bytes <= self.capacity {
+                used + bytes > self.capacity
+            } else {
+                used > 0
             }
-        } else {
-            while *used > 0 {
+        };
+        let mut used = self.used.lock();
+        if needs_wait(*used) {
+            struct WaiterGuard<'a>(&'a AtomicUsize);
+            impl Drop for WaiterGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+            self.waiters.fetch_add(1, Ordering::AcqRel);
+            let _guard = WaiterGuard(&self.waiters);
+            while needs_wait(*used) {
+                on_wait();
                 self.condvar.wait(&mut used);
             }
         }

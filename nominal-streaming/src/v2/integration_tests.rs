@@ -9,6 +9,7 @@ use std::error::Error;
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -2061,5 +2062,292 @@ async fn v2_stalled_stream_does_not_block_other_streams_in_the_pool() {
         state.recorded_doubles_for("flowing"),
         vec![0.0, 1.0, 2.0, 3.0, 4.0]
     );
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_per_stream_budget_isolates_healthy_streams_when_stalled_stream_is_full() {
+    let (base_url, state, server) = start_mock_server().await;
+    state.hang_channels.lock().insert("stalled".to_string());
+    // 2 streams with 4 KiB total budget => 2 KiB per stream.
+    let stream = Arc::new(build_v2_stream(
+        &base_url,
+        V2StreamOpts::default()
+            .with_pool_size(2)
+            .with_max_chunk_bytes(1024)
+            .with_global_byte_budget(4096)
+            .with_max_in_flight_per_stream(1)
+            .with_max_ready_chunks_per_stream(1)
+            .with_liveness_timeout(Duration::from_millis(250))
+            .with_initial_reconnect_backoff(Duration::from_millis(10))
+            .with_max_reconnect_backoff(Duration::from_millis(20))
+            .with_close_timeout(Duration::from_millis(200)),
+        RecordingListener::new(),
+    ));
+
+    // Register both channels so least-loaded pinning puts them on streams 0 and 1.
+    stream
+        .double_writer(ChannelDescriptor::new("stalled"))
+        .push(Duration::from_secs(BASE_SECS), 0.0);
+    stream
+        .double_writer(ChannelDescriptor::new("flowing"))
+        .push(Duration::from_secs(BASE_SECS), 0.0);
+    wait_until("initial flowing point acked", || {
+        state.recorded_doubles_for("flowing").len() == 1
+    })
+    .await;
+
+    // Flood the stalled stream on a background thread until it blocks on its own per-stream budget.
+    let stalled_stream = Arc::clone(&stream);
+    let stalled_pushed = Arc::new(AtomicUsize::new(0));
+    let stalled_pushed_clone = Arc::clone(&stalled_pushed);
+    let stop_stalled = Arc::new(AtomicBool::new(false));
+    let stop_stalled_clone = Arc::clone(&stop_stalled);
+    let stalled_producer = tokio::task::spawn_blocking(move || {
+        let ch = ChannelDescriptor::new("stalled");
+        for batch in 1..200u64 {
+            if stop_stalled_clone.load(Ordering::SeqCst) {
+                break;
+            }
+            let mut w = stalled_stream.double_writer(ch.clone());
+            for j in 0..30u64 {
+                w.push(Duration::from_secs(BASE_SECS + batch * 100 + j), j as f64);
+            }
+            drop(w);
+            stalled_pushed_clone.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    // Wait until the stalled producer stops making progress (blocked on stream 0's 2 KiB budget).
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let pushed_before = stalled_pushed.load(Ordering::SeqCst);
+    assert!(
+        pushed_before > 0 && pushed_before < 199,
+        "stalled producer should block on its own per-stream budget, pushed {pushed_before}"
+    );
+
+    // Pushing to the healthy stream must NOT block even while stream 0's budget is completely full.
+    let healthy_stream = Arc::clone(&stream);
+    let healthy_done = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::task::spawn_blocking(move || {
+            let ch = ChannelDescriptor::new("flowing");
+            for i in 1..=20u64 {
+                let mut w = healthy_stream.double_writer(ch.clone());
+                w.push(Duration::from_secs(BASE_SECS + i), i as f64);
+            }
+        }),
+    )
+    .await;
+    assert!(
+        healthy_done.is_ok(),
+        "healthy stream enqueue must not block when sibling stream budget is full"
+    );
+
+    wait_until("all healthy stream points delivered", || {
+        state.recorded_doubles_for("flowing").len() == 21
+    })
+    .await;
+
+    // Un-hang stream 0 so its liveness timeout reconnects to the healthy server, drains the
+    // blocked producer cleanly, and verifies recovery too.
+    stop_stalled.store(true, Ordering::SeqCst);
+    state.hang_channels.lock().remove("stalled");
+    tokio::time::timeout(Duration::from_secs(5), stalled_producer)
+        .await
+        .expect("stalled producer must unblock once stream 0 recovers")
+        .unwrap();
+    assert!(
+        stream
+            .flush_async_with_timeout(Duration::from_secs(5))
+            .await
+    );
+    drop(stream);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_class1_outage_spills_to_avro_after_retries_and_resumes_live_streaming() {
+    let (base_url, state, server) = start_mock_server().await;
+    // Fail the first 3 stream opens outright (server outage before any chunk is accepted).
+    {
+        let mut errs = state.open_errors.lock();
+        for _ in 0..3 {
+            errs.push_back(Status::unavailable("backend down"));
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let listener = RecordingListener::new();
+    let stream = build_v2_stream_with(
+        &base_url,
+        fast_retry_opts().with_max_chunk_retries(2),
+        Arc::clone(&listener),
+        Some(&dir.path().join("fallback.avro")),
+    );
+
+    // Batch 1 arrives during the outage: after max_chunk_retries (2) + initial attempt (3 failures)
+    // it must spill to the Avro fallback at runtime without closing the stream.
+    let ch = ChannelDescriptor::with_tags("outage_ch", [("env", "test")]);
+    {
+        let mut w = stream.double_writer(ch.clone());
+        for i in 0..4u64 {
+            w.push(Duration::from_secs(BASE_SECS + i), i as f64);
+        }
+    }
+    assert!(
+        stream
+            .flush_async_with_timeout(Duration::from_secs(5))
+            .await,
+        "flush must complete once Class-1 outage retries spill to Avro"
+    );
+
+    let m1 = stream.v2_metrics().unwrap();
+    assert_eq!(m1.points_spilled_to_fallback, 4);
+    assert_eq!(m1.points_acked, 0);
+    assert_eq!(m1.in_flight_bytes, 0);
+
+    // Batch 2 arrives after the server recovers: the stream must resume live gRPC delivery.
+    {
+        let mut w = stream.double_writer(ch);
+        for i in 10..13u64 {
+            w.push(Duration::from_secs(BASE_SECS + i), i as f64);
+        }
+    }
+    assert!(
+        stream
+            .flush_async_with_timeout(Duration::from_secs(5))
+            .await
+    );
+
+    let m2 = stream.v2_metrics().unwrap();
+    assert_eq!(m2.points_spilled_to_fallback, 4);
+    assert_eq!(m2.points_acked, 3);
+    assert_eq!(m2.points_rejected, 0);
+    drop(stream);
+
+    let records = read_fallback_records(dir.path());
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].channel, "outage_ch");
+    assert_eq!(records[0].doubles(), vec![0.0, 1.0, 2.0, 3.0]);
+    assert_eq!(
+        state.recorded_doubles_for("outage_ch"),
+        vec![10.0, 11.0, 12.0]
+    );
+    assert!(listener
+        .errors()
+        .iter()
+        .any(|e| e.kind == V2StreamErrorKind::StreamEnded && e.spilled_to_fallback));
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_stalled_stream_spills_oldest_under_backpressure_to_unblock_single_thread_parser() {
+    let (base_url, state, server) = start_mock_server().await;
+    state.hang_channels.lock().insert("parser_ch".to_string());
+    let dir = tempfile::tempdir().unwrap();
+    let listener = RecordingListener::new();
+    let stream = Arc::new(build_v2_stream_with(
+        &base_url,
+        V2StreamOpts::default()
+            .with_pool_size(1)
+            .with_max_chunk_bytes(256)
+            .with_global_byte_budget(1024)
+            .with_max_in_flight_per_stream(1)
+            .with_max_ready_chunks_per_stream(2)
+            .with_liveness_timeout(Duration::from_millis(400))
+            .with_initial_reconnect_backoff(Duration::from_millis(200))
+            .with_max_reconnect_backoff(Duration::from_millis(200))
+            .with_close_timeout(Duration::from_millis(200)),
+        Arc::clone(&listener),
+        Some(&dir.path().join("fallback.avro")),
+    ));
+
+    // A single-threaded parser pushes ~6 KiB (6x the 1 KiB budget) while the server hangs.
+    // Stall-pressure spilling must unblock enqueue() without hanging.
+    let s = Arc::clone(&stream);
+    let parser = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || {
+            let ch = ChannelDescriptor::new("parser_ch");
+            for batch in 0..12u64 {
+                let mut w = s.double_writer(ch.clone());
+                for j in 0..20u64 {
+                    w.push(
+                        Duration::from_secs(BASE_SECS + batch * 100 + j),
+                        (batch * 100 + j) as f64,
+                    );
+                }
+            }
+        }),
+    )
+    .await;
+    assert!(
+        parser.is_ok(),
+        "single-threaded parser must not freeze when fallback is configured"
+    );
+
+    let m = stream.v2_metrics().unwrap();
+    assert!(
+        m.points_spilled_to_fallback > 0,
+        "expected backpressure spill to Avro, metrics={m:?}"
+    );
+    drop(stream);
+
+    let records = read_fallback_records(dir.path());
+    let total_spilled: usize = records.iter().map(|r| r.doubles().len()).sum();
+    assert_eq!(
+        total_spilled, 240,
+        "all 240 points must be preserved in Avro fallback"
+    );
+    assert!(listener
+        .errors()
+        .iter()
+        .any(|e| e.kind == V2StreamErrorKind::BackpressureSpill && e.spilled_to_fallback));
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_healthy_backpressure_with_fallback_does_not_spill() {
+    let (base_url, state, server) = start_mock_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let listener = RecordingListener::new();
+    let stream = Arc::new(build_v2_stream_with(
+        &base_url,
+        V2StreamOpts::default()
+            .with_pool_size(1)
+            .with_max_chunk_bytes(256)
+            .with_global_byte_budget(1024)
+            .with_max_in_flight_per_stream(2),
+        Arc::clone(&listener),
+        Some(&dir.path().join("fallback.avro")),
+    ));
+
+    // Push ~5 KiB (5x the 1 KiB budget) into a healthy stream with a fallback file configured.
+    let s = Arc::clone(&stream);
+    tokio::task::spawn_blocking(move || {
+        let ch = ChannelDescriptor::new("healthy_ch");
+        for batch in 0..10u64 {
+            let mut w = s.double_writer(ch.clone());
+            for j in 0..20u64 {
+                w.push(Duration::from_secs(BASE_SECS + batch * 100 + j), j as f64);
+            }
+        }
+    })
+    .await
+    .unwrap();
+    stream.flush_async().await;
+
+    let m = stream.v2_metrics().unwrap();
+    assert_eq!(m.points_acked, 200);
+    assert_eq!(m.points_spilled_to_fallback, 0);
+    assert_eq!(m.points_rejected, 0);
+    drop(stream);
+
+    assert_eq!(state.recorded_doubles_for("healthy_ch").len(), 200);
+    assert!(
+        std::fs::read_dir(dir.path()).unwrap().next().is_none(),
+        "healthy backpressure must never create an Avro fallback file"
+    );
+    assert!(listener.errors().is_empty());
     server.abort();
 }

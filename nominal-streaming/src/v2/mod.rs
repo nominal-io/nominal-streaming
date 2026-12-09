@@ -174,7 +174,7 @@ pub(crate) struct V2Backend {
     registry: Arc<PoolSchemaRegistry>,
     buffers: Vec<Arc<StreamBuffer>>,
     controls: Vec<mpsc::UnboundedSender<StreamControl>>,
-    budget: Arc<ByteBudget>,
+    budgets: Vec<Arc<ByteBudget>>,
     metrics: Arc<V2StreamMetrics>,
     listener: Arc<dyn NominalStreamListener>,
     opts: V2StreamOpts,
@@ -237,14 +237,24 @@ impl V2Backend {
 
         let client = GrpcWriteStreamClient::new(channel, token, agent, opts.compression)?;
         let registry = PoolSchemaRegistry::new(dataset_rid_str.to_string(), opts.pool_size);
-        let budget = ByteBudget::new(opts.global_byte_budget);
         let metrics = V2StreamMetrics::new();
         let completion = CompletionLatch::new(opts.pool_size);
 
+        // Split the total memory budget evenly across streams so one stalled stream can never
+        // starve healthy sibling streams.
+        let base_budget = (opts.global_byte_budget / opts.pool_size).max(1);
+        let extra_bytes = if opts.global_byte_budget >= opts.pool_size {
+            opts.global_byte_budget % opts.pool_size
+        } else {
+            0
+        };
+
         let mut buffers = Vec::with_capacity(opts.pool_size);
         let mut controls = Vec::with_capacity(opts.pool_size);
+        let mut budgets = Vec::with_capacity(opts.pool_size);
 
         for stream_index in 0..opts.pool_size {
+            let budget = ByteBudget::new(base_budget + usize::from(stream_index < extra_bytes));
             let buffer = StreamBuffer::new();
             let (control_tx, control_rx) = mpsc::unbounded_channel();
             let ctx = StreamOwnerContext {
@@ -269,13 +279,14 @@ impl V2Backend {
             });
             buffers.push(buffer);
             controls.push(control_tx);
+            budgets.push(budget);
         }
 
         Ok(Self {
             registry,
             buffers,
             controls,
-            budget,
+            budgets,
             metrics,
             listener,
             opts,
@@ -354,7 +365,8 @@ impl V2Backend {
         };
 
         let estimated = estimate_points_encoded_bytes(&points).max(1);
-        let permit = self.budget.acquire_blocking(estimated);
+        let permit = self.budgets[stream_index]
+            .acquire_blocking_with_wake(estimated, || self.buffers[stream_index].wake());
         self.buffers[stream_index].push(
             schema_id,
             points,
@@ -411,7 +423,8 @@ impl V2Backend {
     }
 
     pub(crate) fn metrics_snapshot(&self) -> V2StreamMetricsSnapshot {
-        self.metrics.snapshot(self.budget.used_bytes())
+        let used_bytes: usize = self.budgets.iter().map(|b| b.used_bytes()).sum();
+        self.metrics.snapshot(used_bytes)
     }
 
     pub(crate) fn shutdown(&self) {

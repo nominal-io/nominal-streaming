@@ -68,10 +68,13 @@ pub struct V2StreamOpts {
     /// Must be greater than zero and at most 48 MiB (below the 50 MiB server cap). Defaults to
     /// 4 MiB.
     pub max_chunk_bytes: usize,
-    /// Global in-memory byte budget covering buffered, in-flight, and unacknowledged data.
+    /// Total in-memory byte budget covering buffered, in-flight, and unacknowledged data across
+    /// the pool.
     ///
-    /// When full, `push()` / `enqueue()` blocks until acknowledgments free budget. Defaults to
-    /// 64 MiB.
+    /// Divided evenly across the `pool_size` streams (`global_byte_budget / K` per stream) so a
+    /// stalled stream cannot starve healthy sibling streams. When a stream's budget is full,
+    /// `push()` / `enqueue()` for that stream blocks until acknowledgments or file-fallback
+    /// spills free budget. Defaults to 64 MiB.
     pub global_byte_budget: usize,
     /// Maximum time the head of a stream's unacknowledged FIFO may wait without an acknowledgment
     /// before the stream is treated as dead, cancelled, and reconnected with replay.
@@ -96,9 +99,9 @@ pub struct V2StreamOpts {
     /// buffered is written to the file fallback (when configured) or counted as dropped on close.
     /// Clamped to at least 1 ms. Defaults to 30 seconds.
     pub close_timeout: Duration,
-    /// Maximum retries for a chunk the server rejected with a transient status, or for an
-    /// authentication failure, before the affected points are written to the file fallback (when
-    /// configured) or dropped. Defaults to `5`.
+    /// Maximum retries for a chunk after transient server rejections, authentication failures, or
+    /// (when a file fallback is configured) transport/liveness outages before the affected points
+    /// are written to the file fallback or dropped. Defaults to `5`.
     pub max_chunk_retries: usize,
     /// Maximum chunks a stream keeps built and waiting to be sent before it stops draining its
     /// buffer (`flush()` and shutdown drain regardless).

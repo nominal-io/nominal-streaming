@@ -120,7 +120,7 @@ Set them with `NominalStreamOpts::with_v2_opts(V2StreamOpts::default().with_...)
 | `pool_size` / `with_pool_size` | 4 (`>= 1`) | `K`, the number of gRPC streams. Each open stream counts as one in-flight request on the server for its lifetime, so keep it modest. |
 | `max_in_flight_per_stream` / `with_max_in_flight_per_stream` | 2 | Unacknowledged chunks per stream |
 | `max_chunk_bytes` / `with_max_chunk_bytes` | 4 MiB (max 48 MiB) | Target encoded size of one chunk |
-| `global_byte_budget` / `with_global_byte_budget` | 64 MiB | Memory for buffered, in-flight and unacknowledged data; at least `max_chunk_bytes`. Writes wait when it is full. |
+| `global_byte_budget` / `with_global_byte_budget` | 64 MiB | Total memory budget for buffered, in-flight and unacknowledged data, split evenly across the `K` streams (`global_byte_budget / K` per stream) so one stalled stream cannot starve healthy sibling streams. At least `max_chunk_bytes`. |
 | `max_ready_chunks_per_stream` / `with_max_ready_chunks_per_stream` | 4 | Built chunks that can wait for a free in-flight slot on one stream |
 | `liveness_timeout` / `with_liveness_timeout` | 30 s | How long the oldest unacknowledged chunk can wait before the stream is treated as dead and reconnected |
 | `initial_reconnect_backoff` / `max_reconnect_backoff` (`with_...`) | 100 ms to 10 s, with jitter | Reconnect delay after a transport or auth failure |
@@ -155,11 +155,16 @@ let stream = NominalDatasetStreamBuilder::new()
 
 ### When writes wait (with v2-grpc)
 
-Writes wait when `global_byte_budget` is full, until acknowledgments free it. They don't wait on a request queue. The `flush()` and `flush_async()` methods wait until buffered and in-flight points are acknowledged, or `close_timeout` passes.
+`global_byte_budget` is split evenly across the `K` streams (`global_byte_budget / K` each), so a stalled stream can never block writes to healthy sibling streams. Writes to a stream wait only when *that* stream's byte budget is full:
+
+- **Without a fallback file**, writes block until acknowledgments free budget.
+- **With `with_file_fallback`**, healthy streaming still uses normal backpressure (no unnecessary spills), while a stalled stream (backing off, throttled, or silent past `min(liveness_timeout / 4, 2 s)`) spills its oldest queued chunk to the Avro file to keep upstream parsers moving, and transport/liveness outages spill after `max_chunk_retries` while continuing to reconnect in the background.
+
+The `flush()` and `flush_async()` methods wait until buffered and in-flight points are acknowledged, spilled, or rejected, up to `close_timeout`.
 
 ### Fallback file and close
 
-With `with_file_fallback`, points that can't be delivered are written to the same lazily created Avro file `v1-http` uses (see [Fallback file](fallback.md)): chunks that exhaust `max_chunk_retries`, hit unrecoverable rejections (`UNIMPLEMENTED`, a permanent rejection, a poison head chunk), or are still unacknowledged when `close_timeout` expires. Without a fallback file, those points are dropped and reported.
+With `with_file_fallback`, points that can't be delivered are written to the same lazily created Avro file `v1-http` uses (see [Fallback file](fallback.md)): chunks that exhaust `max_chunk_retries` (including throttling, auth, and transport/liveness outages), hit unrecoverable rejections (`UNIMPLEMENTED`, a permanent rejection, a poison head chunk), are spilled from a stalled stream under backpressure (`BackpressureSpill`), or are still unacknowledged when `close_timeout` expires. Without a fallback file, transport outages keep retrying until close, while unrecoverable rejections and close-timeout leftovers are dropped and reported.
 
 Closing no longer waits forever on a dead server: it waits at most `close_timeout` (default 30 s). Whatever is still unacknowledged or buffered then goes to the fallback file if there is one, and otherwise is reported as `CloseTimeout` and counted in `points_dropped_on_close`.
 

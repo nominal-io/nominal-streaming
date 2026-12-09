@@ -47,9 +47,13 @@ pub enum V2StreamErrorKind {
     /// The points could not be written to the configured file fallback and were lost. The
     /// message describes both the original failure and the fallback error.
     FallbackFailed,
-    /// The server cannot serve the call at all (`UNIMPLEMENTED`, for example a missing v2 route
-    /// or `zstd` codec, or `NOT_FOUND`), so the pending points were not retried.
+    /// The server cannot serve the call (`UNIMPLEMENTED`, for example a missing v2 route or
+    /// `zstd` codec, or `NOT_FOUND`), or a transport/liveness outage exhausted `max_chunk_retries`
+    /// with a file fallback configured.
     StreamEnded,
+    /// A stalled stream's per-stream byte budget filled up while a producer was waiting, so the
+    /// oldest queued chunk was spilled to the configured file fallback to unblock the producer.
+    BackpressureSpill,
 }
 
 /// Structured error reported to [`NominalStreamListener::on_v2_error`](crate::listener::NominalStreamListener::on_v2_error).

@@ -297,6 +297,7 @@ enum LoopEvent {
     Response(Result<Option<WriteStreamResponse>, Box<Status>>),
     Control(Option<StreamControl>),
     LivenessExpired,
+    StallSpillDue,
     SendSlot(Result<OwnedPermit<OutboundMessage>, SendError<()>>),
     DrainBuffer,
     ReconnectDue,
@@ -335,6 +336,9 @@ struct StreamOwner {
     declaration_retries: HashMap<u32, usize>,
     /// Auth failures since a chunk was last accepted.
     auth_failures: usize,
+    /// Consecutive transport/open failures before any chunk was sent on the call (used to bound
+    /// outage stalls when a file fallback is configured).
+    connect_failures: usize,
 }
 
 impl StreamOwner {
@@ -361,6 +365,7 @@ impl StreamOwner {
             refused_schemas: HashSet::new(),
             declaration_retries: HashMap::new(),
             auth_failures: 0,
+            connect_failures: 0,
         }
     }
 
@@ -377,6 +382,7 @@ impl StreamOwner {
             if self.shutting_down && !self.ctx.buffer.is_empty() {
                 self.drain_buffer();
             }
+            self.spill_pressure_if_stalled();
             self.resolve_pending().await;
             if self.aborted || self.is_finished() {
                 break;
@@ -398,6 +404,7 @@ impl StreamOwner {
             let liveness_deadline = self.active.as_ref().and_then(|a| {
                 (!a.unacked.is_empty()).then_some(a.last_progress_at + liveness_timeout)
             });
+            let stall_deadline = self.stall_spill_deadline();
             let has_ready = !self.ready_chunks.is_empty();
             let reconnect_deadline = if self.active.is_none() && has_ready {
                 self.reconnect_at
@@ -422,6 +429,7 @@ impl StreamOwner {
                     LoopEvent::Control(control)
                 }
                 () = sleep_until_opt(liveness_deadline) => LoopEvent::LivenessExpired,
+                () = sleep_until_opt(stall_deadline) => LoopEvent::StallSpillDue,
                 slot = reserve_slot(send_tx) => LoopEvent::SendSlot(slot),
                 () = self.ctx.buffer.notified() => LoopEvent::DrainBuffer,
                 _ = drain_tick.tick() => LoopEvent::DrainBuffer,
@@ -445,8 +453,9 @@ impl StreamOwner {
                 LoopEvent::SendSlot(Ok(permit)) => self.send_next(permit),
                 LoopEvent::SendSlot(Err(_)) => self.handle_outbound_closed(),
                 LoopEvent::DrainBuffer => self.maybe_drain_buffer(),
-                // The next iteration reconnects or sends.
-                LoopEvent::ReconnectDue | LoopEvent::SendHoldExpired => {}
+                // The next iteration checks stall spill, reconnects, or sends.
+                LoopEvent::StallSpillDue | LoopEvent::ReconnectDue | LoopEvent::SendHoldExpired => {
+                }
             }
         }
 
@@ -712,6 +721,7 @@ impl StreamOwner {
                     // Only an accepted chunk proves the session healthy.
                     self.next_backoff = self.ctx.opts.initial_reconnect_backoff;
                     self.auth_failures = 0;
+                    self.connect_failures = 0;
                     self.ctx.metrics.dec_in_flight_chunks();
                     self.ctx.metrics.record_chunk_acked(
                         chunk.point_count,
@@ -970,7 +980,15 @@ impl StreamOwner {
             stream_index = self.ctx.stream_index,
             unacked, "channel-writer ended the v2 WriteStream; reconnecting"
         );
-        self.teardown(ReconnectPolicy::ImmediateIfAccepted);
+        self.teardown_with_class1_failure(
+            ReconnectPolicy::ImmediateIfAccepted,
+            Some(Outcome::new(
+                V2StreamErrorKind::StreamEnded,
+                PointLoss::ServerRejected,
+                "v2 WriteStream closed without accepting chunks after exhausting retries",
+                None,
+            )),
+        );
         self.complete_ready_flushes();
     }
 
@@ -1012,14 +1030,25 @@ impl StreamOwner {
             }
             self.teardown(ReconnectPolicy::Backoff);
         } else if matches!(code, Code::ResourceExhausted | Code::Unavailable) {
-            // Lifetime expiry or server drain.
+            // Lifetime expiry or server drain (or outage if no chunk was accepted).
             info!(
                 stream_index = self.ctx.stream_index,
                 ?code,
                 status_message = status.message(),
                 "v2 WriteStream closed by channel-writer; reconnecting"
             );
-            self.teardown(ReconnectPolicy::ImmediateIfAccepted);
+            self.teardown_with_class1_failure(
+                ReconnectPolicy::ImmediateIfAccepted,
+                Some(Outcome::new(
+                    V2StreamErrorKind::StreamEnded,
+                    PointLoss::ServerRejected,
+                    format!(
+                        "v2 WriteStream failed ({code:?}) after exhausting retries: {}",
+                        status.message()
+                    ),
+                    Some(code as i32),
+                )),
+            );
         } else {
             warn!(
                 stream_index = self.ctx.stream_index,
@@ -1027,7 +1056,18 @@ impl StreamOwner {
                 status_message = status.message(),
                 "v2 WriteStream failed; reconnecting with backoff"
             );
-            self.teardown(ReconnectPolicy::Backoff);
+            self.teardown_with_class1_failure(
+                ReconnectPolicy::Backoff,
+                Some(Outcome::new(
+                    V2StreamErrorKind::StreamEnded,
+                    PointLoss::ServerRejected,
+                    format!(
+                        "v2 WriteStream transport failed ({code:?}) after exhausting retries: {}",
+                        status.message()
+                    ),
+                    Some(code as i32),
+                )),
+            );
         }
         self.complete_ready_flushes();
     }
@@ -1109,7 +1149,98 @@ impl StreamOwner {
             timeout = ?self.ctx.opts.liveness_timeout,
             "no v2 acknowledgment within the liveness timeout; cancelling the stream"
         );
-        self.teardown(ReconnectPolicy::Backoff);
+        self.teardown_with_class1_failure(
+            ReconnectPolicy::Backoff,
+            Some(Outcome::new(
+                V2StreamErrorKind::StreamEnded,
+                PointLoss::ServerRejected,
+                format!(
+                    "no v2 acknowledgment within liveness timeout ({:?}) after exhausting retries",
+                    self.ctx.opts.liveness_timeout
+                ),
+                None,
+            )),
+        );
+        self.complete_ready_flushes();
+    }
+
+    /// How long an active stream with unacknowledged messages may go without progress while a
+    /// producer is blocked on this stream's byte budget before spilling the oldest queued chunk to
+    /// the file fallback.
+    fn stall_spill_threshold(&self) -> Duration {
+        (self.ctx.opts.liveness_timeout / 4)
+            .min(Duration::from_secs(2))
+            .max(Duration::from_millis(50))
+    }
+
+    fn is_stalled_for_spill(&self) -> bool {
+        if self.reconnect_at.is_some() || self.send_hold_until.is_some() {
+            return true;
+        }
+        if let Some(active) = &self.active {
+            if !active.unacked.is_empty()
+                && active.last_progress_at.elapsed() >= self.stall_spill_threshold()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn stall_spill_deadline(&self) -> Option<Instant> {
+        if self.ctx.fallback.is_none()
+            || self.shutting_down
+            || !self.ctx.budget.has_waiters()
+            || self.reconnect_at.is_some()
+            || self.send_hold_until.is_some()
+        {
+            return None;
+        }
+        if self.ready_chunks.is_empty() && self.ctx.buffer.is_empty() {
+            return None;
+        }
+        let active = self.active.as_ref()?;
+        if active.unacked.is_empty() {
+            return None;
+        }
+        Some(active.last_progress_at + self.stall_spill_threshold())
+    }
+
+    /// When a file fallback is configured and a producer is blocked waiting for this stream's
+    /// byte budget while the stream is stalled (backing off, throttled, or silent past the stall
+    /// threshold), spills the oldest queued chunk to disk so upstream producers keep moving.
+    fn spill_pressure_if_stalled(&mut self) {
+        if self.ctx.fallback.is_none()
+            || self.shutting_down
+            || !self.ctx.budget.has_waiters()
+            || !self.is_stalled_for_spill()
+        {
+            return;
+        }
+        if self.ready_chunks.is_empty() && !self.ctx.buffer.is_empty() {
+            self.drain_buffer();
+        }
+        let Some((chunk_id, chunk)) = self.ready_chunks.pop_front() else {
+            return;
+        };
+        warn!(
+            stream_index = self.ctx.stream_index,
+            chunk_id,
+            points = chunk.point_count,
+            bytes = chunk.encoded_bytes,
+            "v2 stream stalled while per-stream byte budget was full; spilling oldest queued chunk to file fallback"
+        );
+        self.queue_resolution(
+            chunk_id,
+            chunk,
+            Outcome::new(
+                V2StreamErrorKind::BackpressureSpill,
+                PointLoss::ServerRejected,
+                "v2 stream stalled while per-stream byte budget was full; spilled oldest queued chunk to file fallback",
+                None,
+            ),
+        );
+        self.complete_ready_flushes();
     }
 
     fn handle_outbound_closed(&mut self) {
@@ -1134,24 +1265,79 @@ impl StreamOwner {
     /// Closes the active stream, returns every unacknowledged chunk to the front of
     /// `ready_chunks` in its original order, and schedules the reconnect.
     fn teardown(&mut self, policy: ReconnectPolicy) {
+        self.teardown_with_class1_failure(policy, None);
+    }
+
+    /// Like [`Self::teardown`], additionally bounding Class-1 (transport/liveness/outage) retries
+    /// by `max_chunk_retries` when a file fallback is configured so chunks spill to disk instead
+    /// of stalling producers indefinitely during an outage. Clean rotations (`ImmediateIfAccepted`
+    /// after accepting a chunk) are never counted as failures.
+    fn teardown_with_class1_failure(
+        &mut self,
+        policy: ReconnectPolicy,
+        class1_failure: Option<Outcome>,
+    ) {
         let Some(active) = self.active.take() else {
             return;
         };
         let accepted_chunk = active.accepted_chunk;
+        let is_clean_rotation =
+            matches!(policy, ReconnectPolicy::ImmediateIfAccepted) && accepted_chunk;
+        let bound_retries =
+            self.ctx.fallback.is_some() && !is_clean_rotation && class1_failure.is_some();
+
         let mut replayed = 0_usize;
+        let mut spilled = 0_usize;
+        let mut unacked_chunks = 0_usize;
+        let mut replay_queue: Vec<(u64, PreparedChunk)> = Vec::new();
         // Unacknowledged declarations are dropped: the next stream declares schemas again.
-        for entry in active.unacked.into_iter().rev() {
-            if let InFlightKind::Chunk { chunk_id, chunk } = entry.kind {
+        for entry in active.unacked {
+            if let InFlightKind::Chunk {
+                chunk_id,
+                mut chunk,
+            } = entry.kind
+            {
+                unacked_chunks += 1;
                 self.ctx.metrics.dec_in_flight_chunks();
+                if bound_retries {
+                    chunk.retry_count += 1;
+                    if chunk.retry_count > self.ctx.opts.max_chunk_retries {
+                        if let Some(outcome) = class1_failure.as_ref() {
+                            self.queue_resolution(chunk_id, chunk, outcome.clone());
+                            spilled += 1;
+                            continue;
+                        }
+                    }
+                }
                 self.ctx.metrics.record_replayed_chunk();
-                self.ready_chunks.push_front((chunk_id, chunk));
+                replay_queue.push((chunk_id, chunk));
                 replayed += 1;
             }
         }
+        for (chunk_id, chunk) in replay_queue.into_iter().rev() {
+            self.ready_chunks.push_front((chunk_id, chunk));
+        }
+
+        // If the call failed before any chunk could be sent (e.g., server unreachable or
+        // declaration never answered), bound consecutive connect failures when a fallback exists.
+        if bound_retries && unacked_chunks == 0 && !self.ready_chunks.is_empty() {
+            self.connect_failures += 1;
+            if self.connect_failures > self.ctx.opts.max_chunk_retries {
+                self.connect_failures = self.ctx.opts.max_chunk_retries;
+                if let Some(outcome) = class1_failure.as_ref() {
+                    let ready = std::mem::take(&mut self.ready_chunks);
+                    for (chunk_id, chunk) in ready {
+                        self.queue_resolution(chunk_id, chunk, outcome.clone());
+                        spilled += 1;
+                    }
+                }
+            }
+        }
+
         // The outbound sender and the call were moved out of `active` above or are dropped here,
         // which aborts the RPC.
 
-        let delay = if matches!(policy, ReconnectPolicy::ImmediateIfAccepted) && accepted_chunk {
+        let delay = if is_clean_rotation {
             None
         } else {
             Some(self.next_reconnect_delay())
@@ -1162,6 +1348,7 @@ impl StreamOwner {
             ?policy,
             accepted_chunk,
             replayed,
+            spilled,
             reconnect_delay = ?delay,
             budget_used_bytes = self.ctx.budget.used_bytes(),
             "closed v2 WriteStream"
