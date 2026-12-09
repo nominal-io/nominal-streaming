@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import pathlib
+import tempfile
 import unittest
 
-from nominal_streaming import PyNominalStreamOpts
+from nominal_streaming import NominalDatasetStream, PyNominalStreamOpts
 
 
 class TestV2TransportOpts(unittest.TestCase):
@@ -42,6 +44,46 @@ class TestV2TransportOpts(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             opts.with_v2_compression("lz4")
+
+    def test_v2_close_and_retry_setters(self) -> None:
+        opts = (
+            PyNominalStreamOpts(transport="v2-grpc")
+            .with_v2_close_timeout_secs(2.5)
+            .with_v2_max_chunk_retries(0)
+            .with_v2_max_ready_chunks_per_stream(8)
+        )
+        self.assertEqual(opts.transport, "v2-grpc")
+
+    def test_v2_invalid_values_raise_value_error(self) -> None:
+        opts = PyNominalStreamOpts(transport="v2-grpc")
+        for secs in (0.0, -1.0, float("nan"), float("inf"), float("-inf"), 1e30):
+            with self.assertRaises(ValueError):
+                opts.with_v2_close_timeout_secs(secs)
+        with self.assertRaises(ValueError):
+            opts.with_v2_max_ready_chunks_per_stream(0)
+
+
+class TestV2FileTargets(unittest.TestCase):
+    def test_file_fallback_is_created_lazily(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "fallback.avro"
+            opts = PyNominalStreamOpts(transport="v2-grpc")
+            stream = (
+                NominalDatasetStream("token", opts)
+                .with_core_consumer("ri.catalog.main.dataset.x")
+                .with_file_fallback(path)
+            )
+            stream.open()
+            stream.close(wait=False)
+            self.assertEqual(list(pathlib.Path(tmp).iterdir()), [])
+
+    def test_to_file_is_rejected_for_v2(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "out.avro"
+            stream = NominalDatasetStream(opts=PyNominalStreamOpts(transport="v2-grpc")).to_file(path)
+            with self.assertRaises(RuntimeError):
+                stream.open()
+            self.assertEqual(list(pathlib.Path(tmp).iterdir()), [])
 
 
 if __name__ == "__main__":

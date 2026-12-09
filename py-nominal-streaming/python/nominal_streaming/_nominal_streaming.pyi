@@ -95,6 +95,23 @@ class PyNominalStreamOpts:
             ValueError: If ``compression`` is not ``"none"``, ``"gzip"``, or ``"zstd"``.
         """
 
+    def with_v2_close_timeout_secs(self, secs: float) -> Self:
+        """Set how long ``close()`` waits for v2 acknowledgments, in seconds.
+
+        Raises:
+            ValueError: If ``secs`` is not finite and greater than zero.
+        """
+
+    def with_v2_max_chunk_retries(self, retries: int) -> Self:
+        """Set the retries per v2 chunk before it is spilled to the file fallback or dropped."""
+
+    def with_v2_max_ready_chunks_per_stream(self, max_chunks: int) -> Self:
+        """Set the maximum built-but-unsent chunks a v2 stream keeps buffered.
+
+        Raises:
+            ValueError: If ``max_chunks`` is less than 1.
+        """
+
     @property
     def track_metrics(self) -> bool:
         """Whether runtime metric channels are enabled."""

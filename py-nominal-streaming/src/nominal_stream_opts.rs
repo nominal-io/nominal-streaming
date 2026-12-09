@@ -153,6 +153,48 @@ impl PyNominalStreamOpts {
         Ok(slf)
     }
 
+    /// Maximum time `close()` waits for outstanding acknowledgments, in seconds.
+    fn with_v2_close_timeout_secs(
+        mut slf: PyRefMut<'_, Self>,
+        secs: f64,
+    ) -> PyResult<PyRefMut<'_, Self>> {
+        if !secs.is_finite() || secs <= 0.0 {
+            return Err(PyValueError::new_err(format!(
+                "close timeout must be a finite number of seconds > 0, got {secs}"
+            )));
+        }
+        let duration = Duration::try_from_secs_f64(secs).map_err(|e| {
+            PyValueError::new_err(format!("invalid close timeout seconds {secs}: {e}"))
+        })?;
+        slf.inner.v2_opts = slf.inner.v2_opts.clone().with_close_timeout(duration);
+        Ok(slf)
+    }
+
+    fn with_v2_max_chunk_retries(
+        mut slf: PyRefMut<'_, Self>,
+        retries: usize,
+    ) -> PyResult<PyRefMut<'_, Self>> {
+        slf.inner.v2_opts = slf.inner.v2_opts.clone().with_max_chunk_retries(retries);
+        Ok(slf)
+    }
+
+    fn with_v2_max_ready_chunks_per_stream(
+        mut slf: PyRefMut<'_, Self>,
+        max_chunks: usize,
+    ) -> PyResult<PyRefMut<'_, Self>> {
+        if max_chunks < 1 {
+            return Err(PyValueError::new_err(
+                "max ready chunks per stream must be >= 1",
+            ));
+        }
+        slf.inner.v2_opts = slf
+            .inner
+            .v2_opts
+            .clone()
+            .with_max_ready_chunks_per_stream(max_chunks);
+        Ok(slf)
+    }
+
     fn with_v2_compression<'py>(
         mut slf: PyRefMut<'py, Self>,
         compression: &str,
