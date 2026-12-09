@@ -64,6 +64,61 @@ Enable `PyNominalStreamOpts(track_metrics=True)` (or pass `track_metrics=True` t
 `NominalDatasetStream.create`) to emit dictionary enqueue staleness and Core
 request latency metrics. Metrics are disabled by default.
 
+### Transport
+
+`PyNominalStreamOpts(transport=...)` (or `.with_transport(...)`, or the `transport`
+argument of `NominalDatasetStream.create`) picks how points are sent to Nominal Core:
+
+- `"v1-http"` (default) sends HTTP requests, and works wherever HTTPS does.
+- `"v2-grpc"` is experimental. It uses the channel-writer v2 `WriteStream` gRPC API, so it
+  needs gRPC (HTTP/2) reachability to the API host.
+
+```python
+opts = PyNominalStreamOpts(transport="v2-grpc")
+stream = NominalDatasetStream("<api key>", opts).with_core_consumer("<dataset rid>")
+```
+
+Any other name raises a `ValueError`. The `"v2-grpc"` options are set with these
+`PyNominalStreamOpts` methods (each returns the options object, so they chain):
+
+| Method | Default | Sets |
+| --- | --- | --- |
+| `with_v2_pool_size(n)` | 4 (>= 1) | Number of gRPC streams |
+| `with_v2_max_in_flight_per_stream(n)` | 2 | Unacknowledged chunks per stream |
+| `with_v2_max_ready_chunks_per_stream(n)` | 4 (>= 1) | Built chunks a stream buffers while waiting to send |
+| `with_v2_max_chunk_bytes(n)` | 4 MiB (max 48 MiB) | Target chunk size |
+| `with_v2_global_byte_budget(n)` | 64 MiB | Memory bound for buffered and unacknowledged data |
+| `with_v2_compression("none" \| "gzip" \| "zstd")` | `"none"` | gRPC compression; `"zstd"` needs `channel-writer >= 0.1086.0` |
+| `with_v2_close_timeout_secs(s)` | 30 | How long `close()` waits for acknowledgments |
+| `with_v2_max_chunk_retries(n)` | 5 | Retries per chunk before it is spilled or dropped |
+
+```python
+opts = (
+    PyNominalStreamOpts()
+    .with_transport("v2-grpc")
+    .with_v2_pool_size(8)
+    .with_v2_compression("zstd")
+    .with_v2_close_timeout_secs(10)
+)
+```
+
+Other `v2-grpc` options keep their Rust defaults.
+
+`with_file_fallback` works with `"v2-grpc"`, using the same lazily created Avro file as
+`"v1-http"`: chunks that exhaust their retries, are permanently rejected, or are still
+unacknowledged when the close timeout expires are written to it instead of being dropped.
+`to_file` (writing every point to a file) is `"v1-http"` only; `open()` raises a
+`RuntimeError` for it with `"v2-grpc"`, and creates no file.
+
+Closing waits at most the close timeout (30 s by default). Without a fallback file, points
+still unacknowledged then are dropped and logged as errors.
+
+Limits: a static bearer token, a fixed pool (the stream holds up to pool size × 1,000
+channels, each combination of name, tags and type counting once), and no
+`WriteStreamResponse.draining` handling yet. The error listener and `v2_metrics()` are Rust
+APIs; from Python, turn logging on with `enable_logging` to see dropped points and stream
+errors.
+
 ## NumPy batches
 
 NumPy is optional: install `nominal-streaming[numpy]`, or use the NumPy installation

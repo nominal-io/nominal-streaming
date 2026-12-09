@@ -9,6 +9,8 @@ Data that cannot be sent to Nominal due to a network disruption or saturation go
 
 The library takes a filename, but that filename is not used because the stream adds its start time (UTC) to the file name automatically. For example, `fallback.avro` becomes `fallback_20260101_120000.avro`.
 
+A fallback file works with both transports. With the experimental [`v2-grpc` transport](configure.md#choose-the-transport) it is the same lazily created Avro file. Chunks that exhaust their bounded retries (throttling, transient errors, authentication errors), are rejected in a way that can't succeed on retry (`UNIMPLEMENTED`, a permanent rejection, or a poison head chunk), or are still unacknowledged when `close_timeout` expires are written to it instead of being dropped. They are counted in `points_spilled_to_fallback` and reported to listeners with `spilled_to_fallback` set.
+
 ::::{tab-set}
 :sync-group: lang
 

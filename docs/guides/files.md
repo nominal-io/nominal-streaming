@@ -7,6 +7,8 @@ This is different from a [fallback file](fallback.md), which only stores data th
 
 A stream can be configured to optionally transmit data to Nominal and _either_ write all data to disk _or_ store failed samples in a fallback file.
 
+Stream files (`stream_to_file`, both file-only and writing every point to a file as well as Nominal) need the default `v1-http` transport. With the experimental [`v2-grpc` transport](configure.md#choose-the-transport), `try_build` returns `StreamBuildError::Invalid` for them. A [fallback file](fallback.md) does work with `v2-grpc`.
+
 ## Write every point to a file
 
 This section covers the full redundancy case: stream to Nominal and also write all data to a file.

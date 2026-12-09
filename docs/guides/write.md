@@ -238,6 +238,8 @@ Backpressure is feedback from the network indicating that it is overloaded. This
 
 To adjust these mechanisms, use the [Batching and backpressure options](configure.md#batching-and-backpressure) on stream creation.
 
+This describes the default `v1-http` transport. The experimental `v2-grpc` transport has no request queue: writes wait when its [global byte budget](configure.md#when-writes-wait-with-v2-grpc) is full. Call `flush()` (or `flush_async()`) to push buffered points out and wait for them to be acknowledged.
+
 ## Watch points arrive
 
 In a workbook on the dataset's asset or run, click **GO LIVE** in the bottom bar to follow new points as the stream sends them. See [Workbooks](https://dev.nominal.io/platform/workbooks/).
