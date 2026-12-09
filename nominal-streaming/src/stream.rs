@@ -371,7 +371,7 @@ impl NominalDatasetStreamBuilder {
     }
 
     fn try_build_v2(self) -> Result<NominalDatasetStream, StreamBuildError> {
-        let Some((token, dataset_rid, handle)) = self.stream_to_core else {
+        let Some((token, dataset_rid, handle)) = self.stream_to_core.clone() else {
             return Err(StreamBuildError::Invalid(
                 "v2-grpc transport requires stream_to_core",
             ));
@@ -379,11 +379,6 @@ impl NominalDatasetStreamBuilder {
         if handle.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
             return Err(StreamBuildError::Invalid(
                 "v2-grpc transport requires a multi-thread tokio runtime",
-            ));
-        }
-        if self.file_fallback.is_some() {
-            return Err(StreamBuildError::Invalid(
-                "file_fallback is not yet supported with v2-grpc transport",
             ));
         }
         if self.stream_to_file.is_some() {
@@ -395,6 +390,10 @@ impl NominalDatasetStreamBuilder {
             .v2_opts
             .validate()
             .map_err(StreamBuildError::Invalid)?;
+
+        // Points the v2 transport gives up on (permanent rejections, exhausted retries, or the
+        // close deadline) are written here instead of being lost.
+        let fallback = self.fallback_consumer()?;
 
         let mut listeners = self.listeners;
         listeners.push(Arc::new(LoggingListener));
@@ -410,6 +409,7 @@ impl NominalDatasetStreamBuilder {
             self.opts.max_points_per_record,
             self.opts.max_request_delay,
             listener,
+            fallback,
         )
         .map_err(StreamBuildError::Client)?;
 
@@ -531,13 +531,22 @@ impl V1Backend {
     }
 
     fn flush_blocking(&self) {
+        self.flush_blocking_until(None);
+    }
+
+    /// Waits until every point is flushed or `deadline` passes. Returns whether all were flushed.
+    fn flush_blocking_until(&self, deadline: Option<Instant>) -> bool {
         self.primary_handle.thread().unpark();
         self.secondary_handle.thread().unpark();
         while self.unflushed_points.load(Ordering::Acquire) > 0 {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return false;
+            }
             self.primary_handle.thread().unpark();
             self.secondary_handle.thread().unpark();
             thread::sleep(Duration::from_millis(10));
         }
+        true
     }
 
     async fn flush_async(&self) {
@@ -721,7 +730,11 @@ impl NominalDatasetStream {
     }
 
     /// Flushes all buffered points and blocks until every point submitted prior to this call has
-    /// been acknowledged (or permanently rejected/dropped on v2, or consumed on v1).
+    /// been consumed (v1), or acknowledged, spilled to the file fallback, or permanently
+    /// rejected/dropped (v2).
+    ///
+    /// On v2 this waits at most [`V2StreamOpts::close_timeout`]; use
+    /// [`Self::flush_with_timeout`] to learn whether the flush completed.
     pub fn flush(&self) {
         match &self.backend {
             StreamBackend::V1(v1) => v1.flush_blocking(),
@@ -734,6 +747,25 @@ impl NominalDatasetStream {
         match &self.backend {
             StreamBackend::V1(v1) => v1.flush_async().await,
             StreamBackend::V2(v2) => v2.flush_async().await,
+        }
+    }
+
+    /// [`Self::flush`] bounded by `timeout`. Returns `true` if every point submitted prior to
+    /// this call was resolved before `timeout` elapsed.
+    pub fn flush_with_timeout(&self, timeout: Duration) -> bool {
+        match &self.backend {
+            StreamBackend::V1(v1) => v1.flush_blocking_until(Instant::now().checked_add(timeout)),
+            StreamBackend::V2(v2) => v2.flush_blocking_with_timeout(timeout),
+        }
+    }
+
+    /// Async variant of [`Self::flush_with_timeout`].
+    pub async fn flush_async_with_timeout(&self, timeout: Duration) -> bool {
+        match &self.backend {
+            StreamBackend::V1(v1) => tokio::time::timeout(timeout, v1.flush_async())
+                .await
+                .is_ok(),
+            StreamBackend::V2(v2) => v2.flush_async_with_timeout(timeout).await,
         }
     }
 

@@ -2,10 +2,12 @@
 //! against a real in-process `tonic` HTTP/2 server over `127.0.0.1:0`.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::error::Error;
 use std::future::Future;
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -13,7 +15,9 @@ use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
 use std::time::Duration;
+use std::time::Instant;
 
+use apache_avro::types::Value as AvroValue;
 use conjure_object::BearerToken;
 use conjure_object::ResourceIdentifier;
 use http::Request;
@@ -79,6 +83,10 @@ enum MockAction {
     Hang,
     /// End the stream with `UNAUTHENTICATED` (simulating mid-stream token expiry).
     EndUnauthenticated,
+    /// End the stream with `UNAVAILABLE` without accepting the chunk.
+    EndUnavailable,
+    /// Acknowledge the chunk with a sequence number it was never sent with.
+    AckWrongSequence,
 }
 
 #[derive(Debug, Default)]
@@ -102,6 +110,13 @@ struct MockServerState {
     seen_encodings: Mutex<Vec<Option<String>>>,
     sequence_violations: AtomicUsize,
     undeclared_schema_violations: AtomicUsize,
+    chunks_received: AtomicUsize,
+    /// Channel names of every `DeclareSchemas` request received, in order.
+    declarations: Mutex<Vec<Vec<String>>>,
+    /// Declarations containing any of these channels are rejected with `INVALID_ARGUMENT`.
+    refused_channels: Mutex<HashSet<String>>,
+    /// Chunks containing any of these channels are never answered (the call hangs).
+    hang_channels: Mutex<HashSet<String>>,
 }
 
 impl MockServerState {
@@ -209,6 +224,23 @@ impl StreamingService<WriteStreamRequest> for WriteStreamHandler {
 
                     match msg.request {
                         Some(WsRequest::DeclareSchemas(decl)) => {
+                            let channels: Vec<String> =
+                                decl.schemas.iter().map(|s| s.channel.clone()).collect();
+                            state.declarations.lock().push(channels.clone());
+                            let refused = {
+                                let refused_channels = state.refused_channels.lock();
+                                channels.iter().any(|c| refused_channels.contains(c))
+                            };
+                            if refused {
+                                let _ = tx
+                                    .send(Ok(rejected_response(
+                                        msg.sequence_number,
+                                        Code::InvalidArgument,
+                                        "SCHEMA_INVALID",
+                                    )))
+                                    .await;
+                                continue;
+                            }
                             for schema in decl.schemas {
                                 schemas.insert(schema.schema_id, schema);
                             }
@@ -221,13 +253,41 @@ impl StreamingService<WriteStreamRequest> for WriteStreamHandler {
                                 .await;
                         }
                         Some(WsRequest::Chunk(chunk)) => {
-                            let action = state
-                                .chunk_actions
-                                .lock()
-                                .pop_front()
-                                .unwrap_or(MockAction::Accept);
+                            state.chunks_received.fetch_add(1, Ordering::SeqCst);
+                            let hangs = {
+                                let hang_channels = state.hang_channels.lock();
+                                chunk.channels.iter().any(|ch| {
+                                    schemas
+                                        .get(&ch.schema_id)
+                                        .is_some_and(|s| hang_channels.contains(&s.channel))
+                                })
+                            };
+                            let action = if hangs {
+                                MockAction::Hang
+                            } else {
+                                state
+                                    .chunk_actions
+                                    .lock()
+                                    .pop_front()
+                                    .unwrap_or(MockAction::Accept)
+                            };
 
                             match action {
+                                MockAction::EndUnavailable => {
+                                    let _ =
+                                        tx.send(Err(Status::unavailable("connection reset"))).await;
+                                    return;
+                                }
+                                MockAction::AckWrongSequence => {
+                                    let _ = tx
+                                        .send(Ok(WriteStreamResponse {
+                                            response: Some(WsResponse::Accepted(Accepted {
+                                                sequence_numbers: vec![msg.sequence_number + 99],
+                                            })),
+                                        }))
+                                        .await;
+                                    continue;
+                                }
                                 MockAction::EndInvalidArgument(reason) => {
                                     let _ = tx.send(Err(Status::invalid_argument(reason))).await;
                                     return;
@@ -467,21 +527,145 @@ fn build_v2_stream(
     v2_opts: V2StreamOpts,
     listener: Arc<RecordingListener>,
 ) -> NominalDatasetStream {
+    build_v2_stream_with(base_url, v2_opts, listener, None)
+}
+
+fn build_v2_stream_with<L: NominalStreamListener + 'static>(
+    base_url: &str,
+    v2_opts: V2StreamOpts,
+    listener: Arc<L>,
+    file_fallback: Option<&Path>,
+) -> NominalDatasetStream {
     let opts = NominalStreamOpts::default()
         .with_base_api_url(base_url)
         .with_max_request_delay(Duration::from_millis(20))
         .with_max_points_per_record(10_000)
         .with_transport(StreamTransport::V2Grpc)
         .with_v2_opts(v2_opts);
-    NominalDatasetStreamBuilder::new()
+    let mut builder = NominalDatasetStreamBuilder::new()
         .stream_to_core(
             test_token(),
             test_dataset_rid(),
             tokio::runtime::Handle::current(),
         )
         .with_options(opts)
-        .add_listener(listener)
-        .build()
+        .add_listener(listener);
+    if let Some(path) = file_fallback {
+        builder = builder.with_file_fallback(path);
+    }
+    builder.build()
+}
+
+/// Fast retry and reconnect settings so failure-path tests finish in milliseconds.
+fn fast_retry_opts() -> V2StreamOpts {
+    V2StreamOpts::default()
+        .with_pool_size(1)
+        .with_initial_reconnect_backoff(Duration::from_millis(5))
+        .with_max_reconnect_backoff(Duration::from_millis(20))
+}
+
+fn rejected_response(sequence_number: u64, code: Code, message: &str) -> WriteStreamResponse {
+    WriteStreamResponse {
+        response: Some(WsResponse::Rejected(Rejected {
+            sequence_number,
+            status: Some(RpcStatus {
+                code: code as i32,
+                message: message.to_string(),
+                details: Vec::new(),
+            }),
+        })),
+    }
+}
+
+/// One decoded record of a file fallback, with union values unwrapped.
+#[derive(Debug)]
+struct FallbackRecord {
+    channel: String,
+    timestamps: Vec<i64>,
+    values: Vec<AvroValue>,
+    tags: HashMap<String, String>,
+}
+
+impl FallbackRecord {
+    fn doubles(&self) -> Vec<f64> {
+        self.values
+            .iter()
+            .map(|v| match v {
+                AvroValue::Double(d) => *d,
+                other => panic!("expected a double, got {other:?}"),
+            })
+            .collect()
+    }
+}
+
+/// Returns the `.avro` files in `dir`. The fallback file name gets the stream's start time
+/// appended, so tests look it up by extension.
+fn fallback_files(dir: &Path) -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "avro"))
+        .collect()
+}
+
+/// Decodes every record of the single fallback file in `dir`.
+fn read_fallback_records(dir: &Path) -> Vec<FallbackRecord> {
+    let files = fallback_files(dir);
+    assert_eq!(files.len(), 1, "expected one fallback file, got {files:?}");
+    let reader = apache_avro::Reader::new(std::fs::File::open(&files[0]).unwrap()).unwrap();
+    reader
+        .map(|record| {
+            let AvroValue::Record(fields) = record.unwrap() else {
+                panic!("fallback entries must be records");
+            };
+            let fields: HashMap<String, AvroValue> = fields.into_iter().collect();
+            let AvroValue::String(channel) = &fields["channel"] else {
+                panic!("channel must be a string");
+            };
+            let AvroValue::Array(timestamps) = &fields["timestamps"] else {
+                panic!("timestamps must be an array");
+            };
+            let AvroValue::Array(values) = &fields["values"] else {
+                panic!("values must be an array");
+            };
+            let AvroValue::Map(tags) = &fields["tags"] else {
+                panic!("tags must be a map");
+            };
+            FallbackRecord {
+                channel: channel.clone(),
+                timestamps: timestamps
+                    .iter()
+                    .map(|t| match t {
+                        AvroValue::Long(t) => *t,
+                        other => panic!("timestamps must be longs, got {other:?}"),
+                    })
+                    .collect(),
+                values: values
+                    .iter()
+                    .map(|v| match v {
+                        AvroValue::Union(_, inner) => (**inner).clone(),
+                        other => other.clone(),
+                    })
+                    .collect(),
+                tags: tags
+                    .iter()
+                    .map(|(k, v)| match v {
+                        AvroValue::String(v) => (k.clone(), v.clone()),
+                        other => panic!("tag values must be strings, got {other:?}"),
+                    })
+                    .collect(),
+            }
+        })
+        .collect()
+}
+
+/// Polls `condition` until it holds, failing the test after five seconds.
+async fn wait_until(what: &str, condition: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !condition() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -986,19 +1170,33 @@ async fn v2_builder_rejects_unsupported_file_combinations() {
         .expect("v2 without core must fail");
     assert!(err.to_string().contains("stream_to_core"));
 
-    // Rejects file_fallback in pass 1.
+    // Rejects stream_to_file alongside stream_to_core.
     let err = NominalDatasetStreamBuilder::new()
         .stream_to_core(
             test_token(),
             test_dataset_rid(),
             tokio::runtime::Handle::current(),
         )
-        .with_file_fallback("/tmp/unused_fallback.avro")
-        .with_options(base_opts)
+        .stream_to_file("/tmp/unused.avro")
+        .with_options(base_opts.clone())
         .try_build()
         .err()
-        .expect("v2 with file_fallback must fail in pass 1");
-    assert!(err.to_string().contains("file_fallback"));
+        .expect("v2 with stream_to_file must fail");
+    assert!(err.to_string().contains("stream_to_file"));
+
+    // Accepts file_fallback; the lazy fallback file is only created on first use.
+    let dir = tempfile::tempdir().unwrap();
+    let stream = NominalDatasetStreamBuilder::new()
+        .stream_to_core(
+            test_token(),
+            test_dataset_rid(),
+            tokio::runtime::Handle::current(),
+        )
+        .with_file_fallback(dir.path().join("fallback.avro"))
+        .with_options(base_opts)
+        .try_build()
+        .expect("v2 with file_fallback must build");
+    drop(stream);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1192,5 +1390,676 @@ async fn v2_flush_during_reconnect_backoff_waits_for_replay() {
     drop(stream);
 
     assert_eq!(state.recorded_doubles_for("flush_backoff"), vec![42.0]);
+    server.abort();
+}
+
+fn throttled() -> MockAction {
+    MockAction::Reject {
+        code: Code::ResourceExhausted as i32,
+        message: "rate limited".to_string(),
+    }
+}
+
+const BASE_SECS: u64 = 1_700_000_000;
+
+fn nanos_at(secs_offset: u64) -> i64 {
+    (BASE_SECS + secs_offset) as i64 * 1_000_000_000
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_spills_to_file_fallback_once_throttle_retries_are_exhausted() {
+    let (base_url, state, server) = start_mock_server().await;
+    state.push_chunk_actions(vec![throttled(); 3]);
+    let dir = tempfile::tempdir().unwrap();
+    let listener = RecordingListener::new();
+    let stream = build_v2_stream_with(
+        &base_url,
+        fast_retry_opts().with_max_chunk_retries(2),
+        Arc::clone(&listener),
+        Some(&dir.path().join("fallback.avro")),
+    );
+
+    {
+        let mut w =
+            stream.double_writer(ChannelDescriptor::with_tags("throttled", [("unit", "c")]));
+        for i in 0..5u64 {
+            w.push(Duration::from_secs(BASE_SECS + i), i as f64 * 0.5);
+        }
+    }
+    stream.flush_async().await;
+
+    let metrics = stream.v2_metrics().unwrap();
+    assert_eq!(
+        state.chunks_received.load(Ordering::SeqCst),
+        3,
+        "one attempt plus max_chunk_retries"
+    );
+    assert_eq!(metrics.points_acked, 0);
+    assert_eq!(metrics.points_spilled_to_fallback, 5);
+    assert_eq!(metrics.points_rejected, 0);
+    assert_eq!(metrics.in_flight_bytes, 0);
+    assert_eq!(
+        state.streams_opened.load(Ordering::SeqCst),
+        1,
+        "per-message throttling must not reconnect"
+    );
+    drop(stream);
+
+    let records = read_fallback_records(dir.path());
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].channel, "throttled");
+    assert_eq!(
+        records[0].tags,
+        HashMap::from([("unit".to_string(), "c".to_string())])
+    );
+    assert_eq!(
+        records[0].timestamps,
+        (0..5).map(nanos_at).collect::<Vec<_>>()
+    );
+    assert_eq!(records[0].doubles(), vec![0.0, 0.5, 1.0, 1.5, 2.0]);
+
+    let errors = listener.errors();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].kind, V2StreamErrorKind::ServerRejected);
+    assert_eq!(errors[0].status_code, Some(Code::ResourceExhausted as i32));
+    assert_eq!(errors[0].total_affected_points(), 5);
+    assert!(errors[0].spilled_to_fallback);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_transient_throttle_recovers_without_touching_file_fallback() {
+    let (base_url, state, server) = start_mock_server().await;
+    state.push_chunk_actions([throttled(), throttled()]);
+    let dir = tempfile::tempdir().unwrap();
+    let listener = RecordingListener::new();
+    let stream = build_v2_stream_with(
+        &base_url,
+        fast_retry_opts().with_max_chunk_retries(3),
+        Arc::clone(&listener),
+        Some(&dir.path().join("fallback.avro")),
+    );
+
+    {
+        let mut w = stream.double_writer(ChannelDescriptor::new("recovers"));
+        for i in 0..5u64 {
+            w.push(Duration::from_secs(BASE_SECS + i), i as f64);
+        }
+    }
+    stream.flush_async().await;
+
+    let metrics = stream.v2_metrics().unwrap();
+    assert_eq!(metrics.points_acked, 5);
+    assert_eq!(metrics.points_spilled_to_fallback, 0);
+    assert_eq!(metrics.points_rejected, 0);
+    assert_eq!(state.chunks_received.load(Ordering::SeqCst), 3);
+    drop(stream);
+
+    assert_eq!(
+        state.recorded_doubles_for("recovers"),
+        vec![0.0, 1.0, 2.0, 3.0, 4.0]
+    );
+    assert!(listener.errors().is_empty());
+    assert!(
+        fallback_files(dir.path()).is_empty(),
+        "the fallback file must only be created when something is spilled"
+    );
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_close_timeout_spills_unacked_and_buffered_points_without_hanging() {
+    let (base_url, state, server) = start_mock_server().await;
+    state.hang_channels.lock().insert("stuck".to_string());
+    let dir = tempfile::tempdir().unwrap();
+    let listener = RecordingListener::new();
+    let stream = build_v2_stream_with(
+        &base_url,
+        V2StreamOpts::default()
+            .with_pool_size(1)
+            .with_max_chunk_bytes(256)
+            .with_global_byte_budget(1024 * 1024)
+            .with_close_timeout(Duration::from_millis(200)),
+        Arc::clone(&listener),
+        Some(&dir.path().join("fallback.avro")),
+    );
+
+    let ch = ChannelDescriptor::new("stuck");
+    {
+        let mut w = stream.double_writer(ch.clone());
+        for i in 0..25u64 {
+            w.push(Duration::from_secs(BASE_SECS + i), i as f64);
+        }
+    }
+    let started = Instant::now();
+    assert!(
+        !stream
+            .flush_async_with_timeout(Duration::from_millis(150))
+            .await,
+        "flush must report that the server never acknowledged"
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+    // Still buffered (never drained into a chunk) when the stream is dropped.
+    {
+        let mut w = stream.double_writer(ch);
+        for i in 25..30u64 {
+            w.push(Duration::from_secs(BASE_SECS + i), i as f64);
+        }
+    }
+
+    let started = Instant::now();
+    drop(stream);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "drop must give up after close_timeout, took {:?}",
+        started.elapsed()
+    );
+
+    let records = read_fallback_records(dir.path());
+    assert!(records.iter().all(|r| r.channel == "stuck"));
+    let mut spilled: Vec<(i64, f64)> = records
+        .iter()
+        .flat_map(|r| r.timestamps.iter().copied().zip(r.doubles()))
+        .collect();
+    spilled.sort_by_key(|(ts, _)| *ts);
+    assert_eq!(
+        spilled,
+        (0..30u64)
+            .map(|i| (nanos_at(i), i as f64))
+            .collect::<Vec<_>>()
+    );
+
+    let errors = listener.errors();
+    assert!(errors
+        .iter()
+        .all(|e| e.kind == V2StreamErrorKind::CloseTimeout && e.spilled_to_fallback));
+    assert_eq!(
+        errors
+            .iter()
+            .map(V2StreamError::total_affected_points)
+            .sum::<usize>(),
+        30
+    );
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_unimplemented_stops_without_retrying_and_spills_all_point_types() {
+    let (base_url, state, server) = start_mock_server().await;
+    state
+        .open_errors
+        .lock()
+        .push_back(Status::unimplemented("Method not found: WriteStream"));
+    let dir = tempfile::tempdir().unwrap();
+    let listener = RecordingListener::new();
+    let stream = build_v2_stream_with(
+        &base_url,
+        fast_retry_opts(),
+        Arc::clone(&listener),
+        Some(&dir.path().join("fallback.avro")),
+    );
+
+    let ts = Duration::from_secs(BASE_SECS);
+    {
+        let mut w = stream.double_writer(ChannelDescriptor::with_tags("temp", [("unit", "c")]));
+        w.push(ts, 1.5);
+        w.push(ts + Duration::from_secs(1), -2.0);
+    }
+    stream
+        .integer_writer(ChannelDescriptor::new("count"))
+        .push(ts, -42);
+    stream
+        .uint64_writer(ChannelDescriptor::new("seq_u64"))
+        .push(ts, u64::MAX);
+    stream
+        .string_writer(ChannelDescriptor::new("mode"))
+        .push(ts, "nominal");
+    stream
+        .struct_writer(ChannelDescriptor::new("meta"))
+        .push(ts, r#"{"ok":true}"#);
+    stream
+        .double_array_writer(ChannelDescriptor::new("vec_f64"))
+        .push(ts, vec![1.0, 2.0]);
+    stream
+        .string_array_writer(ChannelDescriptor::new("vec_str"))
+        .push(ts, ["a", "b"]);
+
+    assert!(
+        stream
+            .flush_async_with_timeout(Duration::from_secs(2))
+            .await,
+        "UNIMPLEMENTED must resolve outstanding points instead of retrying"
+    );
+    let metrics = stream.v2_metrics().unwrap();
+    assert_eq!(metrics.points_spilled_to_fallback, 8);
+    assert_eq!(metrics.points_acked, 0);
+    assert_eq!(metrics.points_rejected, 0);
+    drop(stream);
+
+    assert_eq!(
+        state.streams_opened.load(Ordering::SeqCst),
+        1,
+        "an UNIMPLEMENTED call must not be reopened"
+    );
+    assert_eq!(state.chunks_received.load(Ordering::SeqCst), 0);
+    let errors = listener.errors();
+    assert!(!errors.is_empty());
+    assert!(errors
+        .iter()
+        .all(|e| e.kind == V2StreamErrorKind::StreamEnded
+            && e.status_code == Some(Code::Unimplemented as i32)
+            && e.spilled_to_fallback));
+
+    let records: HashMap<String, FallbackRecord> = read_fallback_records(dir.path())
+        .into_iter()
+        .map(|r| (r.channel.clone(), r))
+        .collect();
+    assert_eq!(records.len(), 7, "{records:?}");
+    let t0 = nanos_at(0);
+    let temp = &records["temp"];
+    assert_eq!(temp.timestamps, vec![t0, nanos_at(1)]);
+    assert_eq!(temp.doubles(), vec![1.5, -2.0]);
+    assert_eq!(temp.tags.get("unit").map(String::as_str), Some("c"));
+
+    let single = |channel: &str| {
+        let record = &records[channel];
+        assert_eq!(record.timestamps, vec![t0], "{channel}");
+        assert!(record.tags.is_empty(), "{channel}");
+        assert_eq!(record.values.len(), 1, "{channel}");
+        record.values[0].clone()
+    };
+    let items = |values: Vec<AvroValue>| {
+        AvroValue::Record(vec![("items".to_string(), AvroValue::Array(values))])
+    };
+    assert_eq!(single("count"), AvroValue::Long(-42));
+    // The v1 Avro schema has no unsigned type, so u64 values are stored bit-for-bit as longs.
+    assert_eq!(single("seq_u64"), AvroValue::Long(u64::MAX as i64));
+    assert_eq!(single("mode"), AvroValue::String("nominal".to_string()));
+    assert_eq!(
+        single("meta"),
+        AvroValue::Record(vec![(
+            "json".to_string(),
+            AvroValue::String(r#"{"ok":true}"#.to_string())
+        )])
+    );
+    assert_eq!(
+        single("vec_f64"),
+        items(vec![AvroValue::Double(1.0), AvroValue::Double(2.0)])
+    );
+    assert_eq!(
+        single("vec_str"),
+        items(vec![
+            AvroValue::String("a".to_string()),
+            AvroValue::String("b".to_string())
+        ])
+    );
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_permission_denied_retries_are_bounded_then_spill_to_fallback() {
+    let (base_url, state, server) = start_mock_server().await;
+    let denied = MockAction::Reject {
+        code: Code::PermissionDenied as i32,
+        message: "no write access to dataset".to_string(),
+    };
+    state.push_chunk_actions(vec![denied; 3]);
+    let dir = tempfile::tempdir().unwrap();
+    let listener = RecordingListener::new();
+    let stream = build_v2_stream_with(
+        &base_url,
+        fast_retry_opts().with_max_chunk_retries(2),
+        Arc::clone(&listener),
+        Some(&dir.path().join("fallback.avro")),
+    );
+
+    {
+        let mut w = stream.double_writer(ChannelDescriptor::new("denied"));
+        for i in 0..3u64 {
+            w.push(Duration::from_secs(BASE_SECS + i), i as f64);
+        }
+    }
+    assert!(
+        stream
+            .flush_async_with_timeout(Duration::from_secs(2))
+            .await,
+        "auth failures must stop after max_chunk_retries"
+    );
+    let metrics = stream.v2_metrics().unwrap();
+    assert_eq!(metrics.points_acked, 0);
+    assert_eq!(metrics.points_spilled_to_fallback, 3);
+    assert_eq!(metrics.points_rejected, 0);
+    drop(stream);
+
+    // Each auth failure replays on a new call; nothing is retried after the third.
+    assert_eq!(state.chunks_received.load(Ordering::SeqCst), 3);
+    assert_eq!(state.streams_opened.load(Ordering::SeqCst), 3);
+    let errors = listener.errors();
+    assert!(errors.iter().all(|e| e.kind == V2StreamErrorKind::Auth));
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.spilled_to_fallback && e.total_affected_points() == 3),
+        "{errors:?}"
+    );
+    let records = read_fallback_records(dir.path());
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].doubles(), vec![0.0, 1.0, 2.0]);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_isolates_refused_schema_and_never_declares_it_again() {
+    let (base_url, state, server) = start_mock_server().await;
+    state.refused_channels.lock().insert("bad_ch".to_string());
+    let listener = RecordingListener::new();
+    // A long batching delay keeps the channels buffered together until the flush, so `bad_ch`
+    // is first declared in a batch with healthy schemas. The assertions below hold for any chunk
+    // boundaries, so they do not depend on that timing.
+    let opts = NominalStreamOpts::default()
+        .with_base_api_url(&base_url)
+        .with_max_request_delay(Duration::from_secs(3600))
+        .with_transport(StreamTransport::V2Grpc)
+        .with_v2_opts(fast_retry_opts());
+    let stream = NominalDatasetStreamBuilder::new()
+        .stream_to_core(
+            test_token(),
+            test_dataset_rid(),
+            tokio::runtime::Handle::current(),
+        )
+        .with_options(opts)
+        .add_listener(Arc::clone(&listener) as Arc<dyn NominalStreamListener>)
+        .build();
+    // Let the stream task finish its startup batching tick and the flush wake-up before
+    // buffering, so the three channels very likely share one chunk.
+    stream.flush_async().await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let ts = Duration::from_secs(BASE_SECS);
+    for name in ["good_a", "bad_ch", "good_b"] {
+        stream
+            .double_writer(ChannelDescriptor::new(name))
+            .push(ts, 1.0);
+    }
+    stream.flush_async().await;
+
+    let phase_one = stream.v2_metrics().unwrap();
+    // Only the chunk carrying `bad_ch` is given up on; it is reported, never retried.
+    assert!(phase_one.points_server_rejected >= 1);
+    assert_eq!(phase_one.points_acked + phase_one.points_server_rejected, 3);
+    assert!(listener
+        .errors()
+        .iter()
+        .any(|e| e.kind == V2StreamErrorKind::DeclarationRejected
+            && e.affected_channels
+                .iter()
+                .any(|c| c.channel.name == "bad_ch")));
+
+    // `good_a` and `good_b` stay usable; `bad_ch` is now rejected at enqueue time.
+    let phase_one_declarations = state.declarations.lock().len();
+    for (name, value) in [("good_a", 2.0), ("bad_ch", 2.0), ("good_b", 3.0)] {
+        stream
+            .double_writer(ChannelDescriptor::new(name))
+            .push(ts + Duration::from_secs(1), value);
+    }
+    stream.flush_async().await;
+
+    let metrics = stream.v2_metrics().unwrap();
+    assert_eq!(metrics.points_acked, phase_one.points_acked + 2);
+    assert_eq!(metrics.points_client_rejected, 1);
+    drop(stream);
+
+    assert!(state.recorded_doubles_for("good_a").ends_with(&[2.0]));
+    assert!(state.recorded_doubles_for("good_b").ends_with(&[3.0]));
+    assert!(state.recorded_doubles_for("bad_ch").is_empty());
+    assert_eq!(state.undeclared_schema_violations.load(Ordering::SeqCst), 0);
+
+    let declarations = state.declarations.lock().clone();
+    // The batch holding `bad_ch` was rejected as a whole...
+    let batch = declarations
+        .iter()
+        .position(|d| d.len() > 1 && d.iter().any(|c| c == "bad_ch"))
+        .unwrap_or_else(|| panic!("expected a multi-schema batch with bad_ch: {declarations:?}"));
+    // ...then every schema in it was declared alone, so only `bad_ch` was refused.
+    for channel in &declarations[batch] {
+        assert!(
+            declarations[batch + 1..]
+                .iter()
+                .any(|d| d.len() == 1 && &d[0] == channel),
+            "{channel} must be declared alone after the batch failed: {declarations:?}"
+        );
+    }
+    assert_eq!(
+        declarations
+            .iter()
+            .filter(|d| d.len() == 1 && d[0] == "bad_ch")
+            .count(),
+        1,
+        "a refused schema must never be declared again: {declarations:?}"
+    );
+    assert!(
+        declarations[phase_one_declarations..]
+            .iter()
+            .all(|d| !d.iter().any(|c| c == "bad_ch")),
+        "{declarations:?}"
+    );
+    let client_rejected = listener.errors().into_iter().any(|e| {
+        e.kind == V2StreamErrorKind::DeclarationRejected
+            && e.status_code.is_none()
+            && e.affected_channels[0].channel.name == "bad_ch"
+            && e.total_affected_points() == 1
+    });
+    assert!(client_rejected);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_reconnects_immediately_only_after_an_accepted_chunk() {
+    // Calls that end before accepting any chunk back off between attempts.
+    let (base_url, state, server) = start_mock_server().await;
+    state.push_chunk_actions([
+        MockAction::EndUnavailable,
+        MockAction::EndUnavailable,
+        MockAction::EndUnavailable,
+    ]);
+    let stream = build_v2_stream(
+        &base_url,
+        V2StreamOpts::default()
+            .with_pool_size(1)
+            .with_initial_reconnect_backoff(Duration::from_millis(60))
+            .with_max_reconnect_backoff(Duration::from_millis(60)),
+        RecordingListener::new(),
+    );
+    stream
+        .double_writer(ChannelDescriptor::new("flaky"))
+        .push(Duration::from_secs(BASE_SECS), 1.0);
+    let started = Instant::now();
+    assert!(
+        stream
+            .flush_async_with_timeout(Duration::from_secs(5))
+            .await
+    );
+    let elapsed = started.elapsed();
+    assert_eq!(stream.v2_metrics().unwrap().points_acked, 1);
+    drop(stream);
+    assert_eq!(state.streams_opened.load(Ordering::SeqCst), 4);
+    // Three jittered backoffs of at least half of 60 ms each.
+    assert!(
+        elapsed >= Duration::from_millis(90),
+        "reconnects must back off when no chunk was accepted, took {elapsed:?}"
+    );
+    assert_eq!(state.recorded_doubles_for("flaky"), vec![1.0]);
+    server.abort();
+
+    // A call that accepted a chunk before draining reconnects without the (long) backoff.
+    let (base_url, state, server) = start_mock_server().await;
+    state.push_chunk_actions([MockAction::AcceptThenDrain]);
+    let stream = build_v2_stream(
+        &base_url,
+        V2StreamOpts::default()
+            .with_pool_size(1)
+            .with_initial_reconnect_backoff(Duration::from_secs(2))
+            .with_max_reconnect_backoff(Duration::from_secs(2)),
+        RecordingListener::new(),
+    );
+    let ch = ChannelDescriptor::new("draining");
+    stream
+        .double_writer(ch.clone())
+        .push(Duration::from_secs(BASE_SECS), 1.0);
+    stream.flush_async().await;
+    stream
+        .double_writer(ch)
+        .push(Duration::from_secs(BASE_SECS + 1), 2.0);
+    assert!(
+        stream
+            .flush_async_with_timeout(Duration::from_millis(900))
+            .await,
+        "a drained call that accepted a chunk must reconnect immediately"
+    );
+    assert_eq!(stream.v2_metrics().unwrap().points_acked, 2);
+    drop(stream);
+    assert_eq!(state.streams_opened.load(Ordering::SeqCst), 2);
+    assert_eq!(state.recorded_doubles_for("draining"), vec![1.0, 2.0]);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_out_of_order_ack_reconnects_and_replays_without_loss() {
+    let (base_url, state, server) = start_mock_server().await;
+    state.push_chunk_actions([MockAction::AckWrongSequence]);
+    let listener = RecordingListener::new();
+    let stream = build_v2_stream(&base_url, fast_retry_opts(), Arc::clone(&listener));
+
+    {
+        let mut w = stream.double_writer(ChannelDescriptor::new("ordered"));
+        for i in 0..3u64 {
+            w.push(Duration::from_secs(BASE_SECS + i), i as f64);
+        }
+    }
+    assert!(
+        stream
+            .flush_async_with_timeout(Duration::from_secs(5))
+            .await
+    );
+
+    let metrics = stream.v2_metrics().unwrap();
+    assert_eq!(metrics.points_acked, 3);
+    assert_eq!(metrics.points_rejected, 0);
+    assert_eq!(metrics.reconnects, 1);
+    assert!(metrics.replayed_chunks >= 1);
+    drop(stream);
+
+    assert_eq!(state.streams_opened.load(Ordering::SeqCst), 2);
+    assert_eq!(state.recorded_doubles_for("ordered"), vec![0.0, 1.0, 2.0]);
+    // The replay redeclared its schema on the new call.
+    assert_eq!(state.undeclared_schema_violations.load(Ordering::SeqCst), 0);
+    assert_eq!(state.declarations.lock().len(), 2);
+    assert!(listener.errors().is_empty());
+    server.abort();
+}
+
+#[derive(Debug, Default)]
+struct PanickingListener {
+    calls: AtomicUsize,
+}
+
+impl NominalStreamListener for PanickingListener {
+    fn on_error(&self, _error: &dyn Error, _request: &WriteRequestNominal) {}
+
+    fn on_v2_error(&self, _error: &V2StreamError) {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        panic!("listener bug");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_panicking_listener_does_not_strand_stream_or_leak_budget() {
+    let (base_url, state, server) = start_mock_server().await;
+    state.push_chunk_actions([MockAction::Reject {
+        code: Code::InvalidArgument as i32,
+        message: "CHANNEL_TYPE_MISMATCH".to_string(),
+    }]);
+    let listener = Arc::new(PanickingListener::default());
+    let stream = build_v2_stream_with(&base_url, fast_retry_opts(), Arc::clone(&listener), None);
+
+    let ch = ChannelDescriptor::new("panicky");
+    // Client-side rejection notifies the listener on the producer thread.
+    stream
+        .double_writer(ChannelDescriptor::new(""))
+        .push(Duration::from_secs(BASE_SECS), 0.0);
+    // Server-side rejection notifies the listener on the stream task.
+    stream
+        .double_writer(ch.clone())
+        .push(Duration::from_secs(BASE_SECS), 1.0);
+    assert!(
+        stream
+            .flush_async_with_timeout(Duration::from_secs(5))
+            .await
+    );
+    stream
+        .double_writer(ch)
+        .push(Duration::from_secs(BASE_SECS + 1), 2.0);
+    assert!(
+        stream
+            .flush_async_with_timeout(Duration::from_secs(5))
+            .await,
+        "the stream task must survive a panicking listener"
+    );
+
+    let metrics = stream.v2_metrics().unwrap();
+    assert_eq!(metrics.points_acked, 1);
+    assert_eq!(metrics.points_rejected, 2);
+    assert_eq!(metrics.in_flight_bytes, 0);
+    drop(stream);
+
+    assert_eq!(listener.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(state.recorded_doubles_for("panicky"), vec![2.0]);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_stalled_stream_does_not_block_other_streams_in_the_pool() {
+    let (base_url, state, server) = start_mock_server().await;
+    state.hang_channels.lock().insert("stalled".to_string());
+    let stream = build_v2_stream(
+        &base_url,
+        V2StreamOpts::default()
+            .with_pool_size(2)
+            .with_max_in_flight_per_stream(1)
+            .with_max_ready_chunks_per_stream(1)
+            .with_close_timeout(Duration::from_millis(200)),
+        RecordingListener::new(),
+    );
+
+    // Schemas go to the least-loaded stream, so `stalled` and `flowing` get their own streams.
+    for i in 0..5u64 {
+        let ts = Duration::from_secs(BASE_SECS + i);
+        stream
+            .double_writer(ChannelDescriptor::new("stalled"))
+            .push(ts, i as f64);
+        stream
+            .double_writer(ChannelDescriptor::new("flowing"))
+            .push(ts, i as f64);
+        let expected = i as usize + 1;
+        wait_until("the healthy stream to keep delivering", || {
+            state.recorded_doubles_for("flowing").len() == expected
+        })
+        .await;
+    }
+
+    assert!(
+        !stream
+            .flush_async_with_timeout(Duration::from_millis(100))
+            .await
+    );
+    let metrics = stream.v2_metrics().unwrap();
+    assert_eq!(metrics.points_acked, 5);
+    assert!(state.recorded_doubles_for("stalled").is_empty());
+    drop(stream);
+
+    assert_eq!(
+        state.recorded_doubles_for("flowing"),
+        vec![0.0, 1.0, 2.0, 3.0, 4.0]
+    );
     server.abort();
 }

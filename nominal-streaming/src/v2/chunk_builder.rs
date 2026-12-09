@@ -21,7 +21,6 @@ use nominal_api::tonic::io::nominal::scout::api::proto::array_points::ArrayType;
 use nominal_api::tonic::io::nominal::scout::api::proto::points::PointsType;
 use nominal_api::tonic::nominal::channel_writer::v2::channel_data;
 use nominal_api::tonic::nominal::channel_writer::v2::values;
-use nominal_api::tonic::nominal::channel_writer::v2::write_stream_request;
 use nominal_api::tonic::nominal::channel_writer::v2::ChannelData;
 use nominal_api::tonic::nominal::channel_writer::v2::DoubleArray;
 use nominal_api::tonic::nominal::channel_writer::v2::DoubleArrays;
@@ -35,11 +34,11 @@ use nominal_api::tonic::nominal::channel_writer::v2::Structs;
 use nominal_api::tonic::nominal::channel_writer::v2::Uint64s;
 use nominal_api::tonic::nominal::channel_writer::v2::Values;
 use nominal_api::tonic::nominal::channel_writer::v2::WriteChunk;
-use nominal_api::tonic::nominal::channel_writer::v2::WriteStreamRequest;
 use nominal_api::tonic::nominal::domains::v1::axis_values;
 use nominal_api::tonic::nominal::domains::v1::AxisValues;
 use nominal_api::tonic::nominal::domains::v1::TimeAxisValues;
 use parking_lot::Mutex;
+use prost::bytes::Bytes;
 use prost::encoding::encoded_len_varint;
 use prost::Message;
 use tokio::sync::futures::Notified;
@@ -53,19 +52,33 @@ use super::schema::PoolSchemaRegistry;
 use crate::types::ChannelDescriptor;
 
 /// A chunk ready to be sent, together with its exact size and budget permit.
+///
+/// The `WriteChunk` is encoded exactly once when the chunk is built; sending or replaying it only
+/// clones the reference-counted [`Bytes`]. It is decoded again only on the cold fallback path.
 #[derive(Debug)]
 pub(crate) struct PreparedChunk {
-    pub chunk: WriteChunk,
-    /// Unique schema ids in `chunk.channels`.
-    pub schemas_used: Vec<u32>,
-    pub channel_point_counts: Vec<ChannelPointCount>,
-    pub total_points: usize,
+    /// The prost-encoded `WriteChunk`.
+    pub encoded_chunk: Bytes,
     /// Exact `encoded_len` of the `WriteStreamRequest` carrying this chunk (sequence number
     /// counted at its maximum width).
     pub encoded_bytes: usize,
-    /// Held as an RAII guard until the chunk is acknowledged or dropped.
+    pub point_count: usize,
+    /// Unique schema ids in the chunk, in channel order.
+    pub schema_ids: Vec<u32>,
+    pub affected_channels: Vec<ChannelPointCount>,
+    /// How many times the server rejected this chunk with a transient status.
+    pub retry_count: usize,
+    /// Held as an RAII guard until the chunk is acknowledged, spilled, or dropped.
     #[allow(dead_code)]
     pub permit: BudgetPermit,
+}
+
+impl PreparedChunk {
+    /// Decodes the chunk again (tests and cold paths only).
+    #[cfg(test)]
+    pub(crate) fn decode_chunk(&self) -> WriteChunk {
+        WriteChunk::decode(self.encoded_chunk.as_ref()).expect("encoded chunk must decode")
+    }
 }
 
 /// Points of a single channel in columnar form.
@@ -521,10 +534,10 @@ impl Cursor {
 // Chunk building
 // ---------------------------------------------------------------------------------------------
 
-/// A sealed chunk before its permit is assigned.
+/// A sealed, encoded chunk before its permit is assigned.
 struct Draft {
-    chunk: WriteChunk,
-    schemas_used: Vec<u32>,
+    encoded_chunk: Bytes,
+    schema_ids: Vec<u32>,
     counts: Vec<(u32, usize)>,
     total_points: usize,
     encoded_bytes: usize,
@@ -545,22 +558,17 @@ impl Accumulator {
             return None;
         }
         let acc = std::mem::take(self);
-        let schemas_used = acc.counts.iter().map(|(id, _)| *id).collect();
+        let schema_ids = acc.counts.iter().map(|(id, _)| *id).collect();
         let total_points = acc.counts.iter().map(|(_, n)| *n).sum();
-        let request = WriteStreamRequest {
-            sequence_number: u64::MAX,
-            request: Some(write_stream_request::Request::Chunk(WriteChunk {
-                channels: acc.channels,
-            })),
+        let chunk = WriteChunk {
+            channels: acc.channels,
         };
-        let encoded_bytes = request.encoded_len();
-        debug_assert_eq!(encoded_bytes, request_len(acc.chunk_len));
-        let Some(write_stream_request::Request::Chunk(chunk)) = request.request else {
-            unreachable!("request was constructed as a chunk");
-        };
+        debug_assert_eq!(chunk.encoded_len(), acc.chunk_len);
+        let encoded_chunk = Bytes::from(chunk.encode_to_vec());
+        let encoded_bytes = request_len(encoded_chunk.len());
         Some(Draft {
-            chunk,
-            schemas_used,
+            encoded_chunk,
+            schema_ids,
             counts: acc.counts,
             total_points,
             encoded_bytes,
@@ -648,7 +656,7 @@ fn finish(
     permit: BudgetPermit,
     describe: &impl Fn(u32) -> Option<ChannelDescriptor>,
 ) -> PreparedChunk {
-    let channel_point_counts = draft
+    let affected_channels = draft
         .counts
         .iter()
         .filter_map(|(id, points)| {
@@ -659,11 +667,12 @@ fn finish(
         })
         .collect();
     PreparedChunk {
-        chunk: draft.chunk,
-        schemas_used: draft.schemas_used,
-        channel_point_counts,
-        total_points: draft.total_points,
+        encoded_chunk: draft.encoded_chunk,
         encoded_bytes: draft.encoded_bytes,
+        point_count: draft.total_points,
+        schema_ids: draft.schema_ids,
+        affected_channels,
+        retry_count: 0,
         permit,
     }
 }
@@ -784,6 +793,9 @@ mod tests {
     use nominal_api::tonic::io::nominal::scout::api::proto::Uint64Point;
     use nominal_api::tonic::io::nominal::scout::api::proto::Uint64Points;
 
+    use nominal_api::tonic::nominal::channel_writer::v2::write_stream_request;
+    use nominal_api::tonic::nominal::channel_writer::v2::WriteStreamRequest;
+
     use super::super::budget::ByteBudget;
     use super::*;
 
@@ -882,36 +894,35 @@ mod tests {
     fn check_invariants(chunks: &[PreparedChunk], max: usize) -> usize {
         let mut total = 0;
         for c in chunks {
-            assert!(!c.chunk.channels.is_empty());
-            assert!(c.chunk.channels.len() <= MAX_CHANNELS_PER_CHUNK);
-            let mut ids: Vec<u32> = c.chunk.channels.iter().map(|ch| ch.schema_id).collect();
-            assert_eq!(ids, c.schemas_used);
+            let chunk = c.decode_chunk();
+            assert!(!chunk.channels.is_empty());
+            assert!(chunk.channels.len() <= MAX_CHANNELS_PER_CHUNK);
+            let mut ids: Vec<u32> = chunk.channels.iter().map(|ch| ch.schema_id).collect();
+            assert_eq!(ids, c.schema_ids);
             ids.sort_unstable();
             ids.dedup();
-            assert_eq!(ids.len(), c.chunk.channels.len(), "schema id repeated");
+            assert_eq!(ids.len(), chunk.channels.len(), "schema id repeated");
+            assert_eq!(c.retry_count, 0);
             let mut points = 0;
-            for ch in &c.chunk.channels {
+            for ch in &chunk.channels {
                 let pd = point_data(ch);
                 let n = column_len(pd);
                 assert!((1..=MAX_POINTS_PER_COLUMN).contains(&n));
                 assert_eq!(timestamps_of(pd).len(), n);
                 points += n;
             }
-            assert_eq!(points, c.total_points);
+            assert_eq!(points, c.point_count);
             assert_eq!(
                 points,
-                c.channel_point_counts
-                    .iter()
-                    .map(|p| p.points)
-                    .sum::<usize>()
+                c.affected_channels.iter().map(|p| p.points).sum::<usize>()
             );
             let encoded = WriteStreamRequest {
                 sequence_number: u64::MAX,
-                request: Some(write_stream_request::Request::Chunk(c.chunk.clone())),
+                request: Some(write_stream_request::Request::Chunk(chunk.clone())),
             }
             .encoded_len();
             assert_eq!(encoded, c.encoded_bytes);
-            if c.total_points > 1 {
+            if c.point_count > 1 {
                 assert!(c.encoded_bytes <= max, "{} > {max}", c.encoded_bytes);
             }
             assert_eq!(c.permit.bytes(), c.encoded_bytes);
@@ -989,7 +1000,7 @@ mod tests {
         assert_eq!(chunks.len(), 1);
         assert_eq!(check_invariants(&chunks, 1 << 20), 7 * n);
         let expected_ts: Vec<Timestamp> = (0..n).map(|i| ts(i).unwrap()).collect();
-        for ch in &chunks[0].chunk.channels {
+        for ch in &chunks[0].decode_chunk().channels {
             let pd = point_data(ch);
             assert_eq!(timestamps_of(pd), expected_ts.as_slice());
             match (ch.schema_id, values_of(pd)) {
@@ -1061,8 +1072,9 @@ mod tests {
         // Order is preserved across the split.
         let mut expected = 0;
         for c in &chunks {
-            assert_eq!(c.chunk.channels.len(), 1);
-            match values_of(point_data(&c.chunk.channels[0])) {
+            let chunk = c.decode_chunk();
+            assert_eq!(chunk.channels.len(), 1);
+            match values_of(point_data(&chunk.channels[0])) {
                 values::Values::Doubles(v) => {
                     for value in &v.values {
                         assert_eq!(*value, expected as f64 * 0.5);
@@ -1080,9 +1092,7 @@ mod tests {
         let n = 500;
         let (_budget, chunks) = build(column_of(strings(n, 10_000)), max);
         assert!(chunks.len() > 1);
-        assert!(chunks
-            .iter()
-            .all(|c| c.total_points < MAX_POINTS_PER_COLUMN));
+        assert!(chunks.iter().all(|c| c.point_count < MAX_POINTS_PER_COLUMN));
         assert_eq!(check_invariants(&chunks, max), n);
         // Chunks are packed tightly: all but the last must not have room for another string.
         for c in &chunks[..chunks.len() - 1] {
@@ -1122,7 +1132,7 @@ mod tests {
         // Each channel's points are contiguous and in order.
         let mut seen: BTreeMap<u32, usize> = BTreeMap::new();
         for c in &chunks {
-            for ch in &c.chunk.channels {
+            for ch in &c.decode_chunk().channels {
                 let pd = point_data(ch);
                 let start = *seen.get(&ch.schema_id).unwrap_or(&0);
                 for (j, t) in timestamps_of(pd).iter().enumerate() {
@@ -1139,7 +1149,7 @@ mod tests {
     fn oversized_single_point_still_makes_progress() {
         let (_budget, chunks) = build(column_of(strings(3, 1_000)), 10);
         assert_eq!(chunks.len(), 3);
-        assert!(chunks.iter().all(|c| c.total_points == 1));
+        assert!(chunks.iter().all(|c| c.point_count == 1));
     }
 
     #[test]

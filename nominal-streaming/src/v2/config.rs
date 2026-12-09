@@ -61,7 +61,7 @@ pub struct V2StreamOpts {
     /// Keep modest: every open stream counts as one in-flight request on channel-writer for its
     /// entire lifetime. Defaults to `4`.
     pub pool_size: usize,
-    /// Maximum unacknowledged messages in flight per stream (`W`). Defaults to `4`.
+    /// Maximum unacknowledged messages in flight per stream (`W`). Defaults to `2`.
     pub max_in_flight_per_stream: usize,
     /// Target maximum uncompressed encoded protobuf size per `WriteStreamRequest` (`S`), in bytes.
     ///
@@ -80,26 +80,52 @@ pub struct V2StreamOpts {
     pub liveness_timeout: Duration,
     /// Initial backoff delay before reconnecting after a transport or auth failure.
     ///
-    /// Clean lifetime expiry (`RESOURCE_EXHAUSTED`) and server drain (`UNAVAILABLE`) reconnect
-    /// immediately without backoff on the first attempt. Defaults to 100 ms.
+    /// A call that ends cleanly (lifetime expiry `RESOURCE_EXHAUSTED`, server drain
+    /// `UNAVAILABLE`, or EOF) after the server accepted at least one chunk on it reconnects
+    /// immediately; every other reconnect waits a jittered (`[0.5x, 1.0x]`) capped exponential
+    /// backoff. Defaults to 100 ms.
     pub initial_reconnect_backoff: Duration,
     /// Maximum capped exponential backoff delay between reconnect attempts. Defaults to 10 seconds.
     pub max_reconnect_backoff: Duration,
     /// Per-message gRPC compression setting. Defaults to [`V2Compression::None`].
     pub compression: V2Compression,
+    /// Maximum time `flush()` waits for outstanding points, and the deadline `Drop` gives the
+    /// pool to drain and close cleanly.
+    ///
+    /// When the deadline passes during shutdown, every point still unacknowledged, queued, or
+    /// buffered is written to the file fallback (when configured) or counted as dropped on close.
+    /// Clamped to at least 1 ms. Defaults to 30 seconds.
+    pub close_timeout: Duration,
+    /// Maximum retries for a chunk the server rejected with a transient status, or for an
+    /// authentication failure, before the affected points are written to the file fallback (when
+    /// configured) or dropped. Defaults to `5`.
+    pub max_chunk_retries: usize,
+    /// Maximum chunks a stream keeps built and waiting to be sent before it stops draining its
+    /// buffer (`flush()` and shutdown drain regardless).
+    ///
+    /// While a stream is disconnected or backing off, new points keep coalescing into full-size
+    /// chunks in that stream's buffer instead of producing many small chunks. Clamped to at
+    /// least `1`. Defaults to `4`.
+    pub max_ready_chunks_per_stream: usize,
 }
+
+/// Default number of unacknowledged messages in flight per stream (`W`).
+pub(crate) const DEFAULT_V2_MAX_IN_FLIGHT_PER_STREAM: usize = 2;
 
 impl Default for V2StreamOpts {
     fn default() -> Self {
         Self {
             pool_size: 4,
-            max_in_flight_per_stream: 4,
+            max_in_flight_per_stream: DEFAULT_V2_MAX_IN_FLIGHT_PER_STREAM,
             max_chunk_bytes: 4 * 1024 * 1024,
             global_byte_budget: 64 * 1024 * 1024,
             liveness_timeout: Duration::from_secs(30),
             initial_reconnect_backoff: Duration::from_millis(100),
             max_reconnect_backoff: Duration::from_secs(10),
             compression: V2Compression::None,
+            close_timeout: Duration::from_secs(30),
+            max_chunk_retries: 5,
+            max_ready_chunks_per_stream: 4,
         }
     }
 }
@@ -145,6 +171,23 @@ impl V2StreamOpts {
         self
     }
 
+    /// Sets [`Self::close_timeout`], clamped to at least 1 ms.
+    pub fn with_close_timeout(mut self, timeout: Duration) -> Self {
+        self.close_timeout = timeout.max(Duration::from_millis(1));
+        self
+    }
+
+    pub fn with_max_chunk_retries(mut self, retries: usize) -> Self {
+        self.max_chunk_retries = retries;
+        self
+    }
+
+    /// Sets [`Self::max_ready_chunks_per_stream`], clamped to at least `1`.
+    pub fn with_max_ready_chunks_per_stream(mut self, max: usize) -> Self {
+        self.max_ready_chunks_per_stream = max.max(1);
+        self
+    }
+
     pub(crate) fn validate(&self) -> Result<(), &'static str> {
         if self.pool_size == 0 {
             return Err("v2 pool_size must be greater than zero");
@@ -167,6 +210,46 @@ impl V2StreamOpts {
         if self.max_reconnect_backoff < self.initial_reconnect_backoff {
             return Err("v2 max_reconnect_backoff must be >= initial_reconnect_backoff");
         }
+        if self.close_timeout.is_zero() {
+            return Err("v2 close_timeout must be greater than zero");
+        }
+        if self.max_ready_chunks_per_stream == 0 {
+            return Err("v2 max_ready_chunks_per_stream must be greater than zero");
+        }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_match_documented_values() {
+        let opts = V2StreamOpts::default();
+        assert_eq!(opts.pool_size, 4);
+        assert_eq!(opts.max_in_flight_per_stream, 2);
+        assert_eq!(opts.max_chunk_bytes, 4 * 1024 * 1024);
+        assert_eq!(opts.global_byte_budget, 64 * 1024 * 1024);
+        assert_eq!(opts.compression, V2Compression::None);
+        assert_eq!(opts.liveness_timeout, Duration::from_secs(30));
+        assert_eq!(opts.initial_reconnect_backoff, Duration::from_millis(100));
+        assert_eq!(opts.max_reconnect_backoff, Duration::from_secs(10));
+        assert_eq!(opts.close_timeout, Duration::from_secs(30));
+        assert_eq!(opts.max_chunk_retries, 5);
+        assert_eq!(opts.max_ready_chunks_per_stream, 4);
+        assert!(opts.validate().is_ok());
+    }
+
+    #[test]
+    fn builders_clamp_lower_bounds() {
+        let opts = V2StreamOpts::default()
+            .with_close_timeout(Duration::ZERO)
+            .with_max_ready_chunks_per_stream(0)
+            .with_max_chunk_retries(0);
+        assert_eq!(opts.close_timeout, Duration::from_millis(1));
+        assert_eq!(opts.max_ready_chunks_per_stream, 1);
+        assert_eq!(opts.max_chunk_retries, 0);
+        assert!(opts.validate().is_ok());
     }
 }

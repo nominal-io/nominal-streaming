@@ -1,4 +1,5 @@
-//! Pass-1 schema identity, deterministic stream sharding, and per-stream schema budgets.
+//! Schema identity, least-loaded stream pinning, per-stream schema budgets, and permanent
+//! refusal of schemas the server rejected.
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -33,32 +34,21 @@ impl SchemaKey {
     }
 }
 
-const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-
-fn fnv1a(hash: &mut u64, bytes: &[u8]) {
-    for b in bytes {
-        *hash ^= u64::from(*b);
-        *hash = hash.wrapping_mul(FNV_PRIME);
-    }
+/// Why a schema key could not be admitted at `push()` / `enqueue()` time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AdmissionError {
+    /// No stream in the pool has room for the schema under the 1,000-schema / 8 MiB budgets.
+    BudgetExceeded(String),
+    /// The server permanently refused this schema's declaration.
+    Refused(String),
 }
 
-/// Deterministically maps a schema key to one of `pool_size` streams (FNV-1a 64-bit).
-pub(crate) fn stream_index_for_key(key: &SchemaKey, pool_size: usize) -> usize {
-    let mut hash = FNV_OFFSET;
-    fnv1a(&mut hash, key.channel.as_bytes());
-    fnv1a(&mut hash, &[0xff]);
-    if let Some(tags) = &key.tags {
-        // BTreeMap iterates in sorted key order.
-        for (k, v) in tags.iter() {
-            fnv1a(&mut hash, k.as_bytes());
-            fnv1a(&mut hash, &[0x00]);
-            fnv1a(&mut hash, v.as_bytes());
-            fnv1a(&mut hash, &[0xff]);
-        }
-    }
-    fnv1a(&mut hash, &(key.channel_type as i32).to_le_bytes());
-    (hash % pool_size as u64) as usize
+/// What the cold path needs to turn a v2 column back into a v1 `Series`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SchemaMeta {
+    pub descriptor: ChannelDescriptor,
+    pub tags: HashMap<String, String>,
+    pub channel_type: ChannelType,
 }
 
 #[derive(Debug)]
@@ -67,6 +57,8 @@ struct RegisteredSchema {
     descriptor: ChannelDescriptor,
     #[allow(dead_code)]
     stream_index: usize,
+    /// Set once the server permanently refuses the declaration; never cleared.
+    refused: Option<String>,
 }
 
 #[derive(Debug)]
@@ -78,12 +70,38 @@ struct RegistryInner {
     next_schema_id: u32,
 }
 
+impl RegistryInner {
+    /// The stream with the fewest schemas that can still admit one of `encoded` bytes, breaking
+    /// ties by the lowest index.
+    fn least_loaded_stream(&self, encoded: usize) -> Option<usize> {
+        (0..self.stream_counts.len())
+            .filter(|&i| {
+                self.stream_counts[i] < MAX_SCHEMAS_PER_STREAM
+                    && self.stream_bytes[i] + encoded <= MAX_SCHEMA_BYTES_PER_STREAM
+            })
+            .min_by_key(|&i| (self.stream_counts[i], i))
+    }
+
+    fn lookup(&self, key: &SchemaKey) -> Option<Result<(u32, usize), AdmissionError>> {
+        let &(schema_id, stream_index) = self.by_key.get(key)?;
+        Some(
+            match self.by_id.get(&schema_id).and_then(|s| s.refused.as_ref()) {
+                Some(reason) => Err(AdmissionError::Refused(format!(
+                    "channel '{}' was refused by the server: {reason}",
+                    key.channel
+                ))),
+                None => Ok((schema_id, stream_index)),
+            },
+        )
+    }
+}
+
 /// Pool-wide schema registry. Schema ids are unique across the pool; each schema is pinned to
-/// one stream and counted against that stream's schema count and byte budgets.
+/// one stream (the least loaded one when it is first seen) and counted against that stream's
+/// schema count and byte budgets.
 #[derive(Debug)]
 pub(crate) struct PoolSchemaRegistry {
     dataset_rid: String,
-    pool_size: usize,
     inner: RwLock<RegistryInner>,
 }
 
@@ -93,7 +111,6 @@ impl PoolSchemaRegistry {
         assert!(pool_size > 0, "pool_size must be greater than zero");
         Arc::new(Self {
             dataset_rid,
-            pool_size,
             inner: RwLock::new(RegistryInner {
                 by_key: HashMap::new(),
                 by_id: HashMap::new(),
@@ -106,23 +123,30 @@ impl PoolSchemaRegistry {
     }
 
     /// Returns `(schema_id, stream_index)`, registering the schema if it is new.
+    ///
+    /// A new schema goes to the stream with the fewest registered schemas that can still fit it
+    /// (lowest index on ties) and stays pinned there.
     pub(crate) fn get_or_register(
         &self,
         descriptor: &ChannelDescriptor,
         channel_type: ChannelType,
-    ) -> Result<(u32, usize), String> {
+    ) -> Result<(u32, usize), AdmissionError> {
         let key = SchemaKey::from_descriptor(descriptor, channel_type);
-        if let Some(found) = self.inner.read().by_key.get(&key) {
-            return Ok(*found);
+        if let Some(found) = self.inner.read().lookup(&key) {
+            return found;
         }
 
         let mut inner = self.inner.write();
-        if let Some(found) = inner.by_key.get(&key) {
-            return Ok(*found);
+        if let Some(found) = inner.lookup(&key) {
+            return found;
         }
 
-        let stream_index = stream_index_for_key(&key, self.pool_size);
         let schema_id = inner.next_schema_id;
+        if schema_id == u32::MAX {
+            return Err(AdmissionError::BudgetExceeded(
+                "v2 schema id space exhausted".to_string(),
+            ));
+        }
         let proto = Schema {
             schema_id,
             dataset_rid: self.dataset_rid.clone(),
@@ -138,23 +162,27 @@ impl PoolSchemaRegistry {
         };
         let encoded = proto.encoded_len();
 
-        if inner.stream_counts[stream_index] + 1 > MAX_SCHEMAS_PER_STREAM {
-            return Err(format!(
-                "v2 stream {stream_index} schema limit of {MAX_SCHEMAS_PER_STREAM} reached \
-                 while registering channel '{}'",
-                key.channel
-            ));
-        }
-        if inner.stream_bytes[stream_index] + encoded > MAX_SCHEMA_BYTES_PER_STREAM {
-            return Err(format!(
-                "v2 stream {stream_index} schema byte budget of {MAX_SCHEMA_BYTES_PER_STREAM} \
-                 bytes exceeded while registering channel '{}'",
-                key.channel
-            ));
-        }
-        if schema_id == u32::MAX {
-            return Err("v2 schema id space exhausted".to_string());
-        }
+        let Some(stream_index) = inner.least_loaded_stream(encoded) else {
+            let pool_size = inner.stream_counts.len();
+            let message = if inner
+                .stream_counts
+                .iter()
+                .all(|&count| count >= MAX_SCHEMAS_PER_STREAM)
+            {
+                format!(
+                    "v2 schema limit of {MAX_SCHEMAS_PER_STREAM} per stream reached on all \
+                     {pool_size} stream(s) while registering channel '{}'",
+                    key.channel
+                )
+            } else {
+                format!(
+                    "v2 schema byte budget of {MAX_SCHEMA_BYTES_PER_STREAM} bytes per stream \
+                     exceeded on all {pool_size} stream(s) while registering channel '{}'",
+                    key.channel
+                )
+            };
+            return Err(AdmissionError::BudgetExceeded(message));
+        };
 
         inner.next_schema_id += 1;
         inner.stream_counts[stream_index] += 1;
@@ -166,6 +194,7 @@ impl PoolSchemaRegistry {
                 proto,
                 descriptor: descriptor.clone(),
                 stream_index,
+                refused: None,
             },
         );
         Ok((schema_id, stream_index))
@@ -185,6 +214,35 @@ impl PoolSchemaRegistry {
             .by_id
             .get(&schema_id)
             .map(|s| s.descriptor.clone())
+    }
+
+    /// Channel, tags, and type of a registered schema, for converting a chunk back to v1 points.
+    pub(crate) fn lookup_schema(&self, schema_id: u32) -> Option<SchemaMeta> {
+        let inner = self.inner.read();
+        let schema = inner.by_id.get(&schema_id)?;
+        Some(SchemaMeta {
+            descriptor: schema.descriptor.clone(),
+            tags: schema.proto.tags.clone(),
+            channel_type: ChannelType::try_from(schema.proto.r#type)
+                .unwrap_or(ChannelType::Unspecified),
+        })
+    }
+
+    /// Permanently refuses `schema_id`: it is never declared again and later points for it are
+    /// rejected at `push()` / `enqueue()` time. The first reason is kept.
+    pub(crate) fn refuse_schema(&self, schema_id: u32, reason: impl Into<String>) {
+        if let Some(schema) = self.inner.write().by_id.get_mut(&schema_id) {
+            schema.refused.get_or_insert_with(|| reason.into());
+        }
+    }
+
+    /// The reason `schema_id` was refused, if it was.
+    pub(crate) fn is_refused(&self, schema_id: u32) -> Option<String> {
+        self.inner
+            .read()
+            .by_id
+            .get(&schema_id)
+            .and_then(|s| s.refused.clone())
     }
 
     #[cfg(test)]
@@ -250,22 +308,82 @@ mod tests {
     }
 
     #[test]
-    fn hashing_is_deterministic() {
-        let key = SchemaKey::from_descriptor(
-            &ChannelDescriptor::with_tags("c", [("b", "2"), ("a", "1")]),
-            ChannelType::Double,
-        );
-        let idx = stream_index_for_key(&key, 7);
-        for _ in 0..10 {
-            assert_eq!(stream_index_for_key(&key, 7), idx);
+    fn assigns_least_loaded_stream_then_pins() {
+        let reg = registry(3);
+        let streams: Vec<usize> = (0..6)
+            .map(|i| {
+                reg.get_or_register(
+                    &ChannelDescriptor::new(format!("c{i}")),
+                    ChannelType::Double,
+                )
+                .unwrap()
+                .1
+            })
+            .collect();
+        // Fewest schemas first, ties broken by the lowest index.
+        assert_eq!(streams, vec![0, 1, 2, 0, 1, 2]);
+        for (i, stream) in streams.iter().enumerate() {
+            let again = reg
+                .get_or_register(
+                    &ChannelDescriptor::new(format!("c{i}")),
+                    ChannelType::Double,
+                )
+                .unwrap();
+            assert_eq!(again.1, *stream, "schema must stay pinned to its stream");
         }
-        assert!(idx < 7);
-        // Insertion order of tags must not matter.
-        let other = SchemaKey::from_descriptor(
-            &ChannelDescriptor::with_tags("c", [("a", "1"), ("b", "2")]),
-            ChannelType::Double,
+        for stream in 0..3 {
+            assert_eq!(reg.schema_count_for_stream(stream), 2);
+        }
+    }
+
+    #[test]
+    fn fills_other_streams_once_one_is_full() {
+        let reg = registry(2);
+        for i in 0..2 * MAX_SCHEMAS_PER_STREAM {
+            reg.get_or_register(
+                &ChannelDescriptor::new(format!("c{i}")),
+                ChannelType::Double,
+            )
+            .unwrap();
+        }
+        assert_eq!(reg.schema_count_for_stream(0), MAX_SCHEMAS_PER_STREAM);
+        assert_eq!(reg.schema_count_for_stream(1), MAX_SCHEMAS_PER_STREAM);
+        assert!(matches!(
+            reg.get_or_register(&ChannelDescriptor::new("overflow"), ChannelType::Double),
+            Err(AdmissionError::BudgetExceeded(_))
+        ));
+    }
+
+    #[test]
+    fn refused_schema_fails_fast_and_keeps_first_reason() {
+        let reg = registry(2);
+        let desc = ChannelDescriptor::with_tags("bad", [("k", "v")]);
+        let (id, _) = reg.get_or_register(&desc, ChannelType::Double).unwrap();
+        assert_eq!(reg.is_refused(id), None);
+        reg.refuse_schema(id, "INVALID_ARGUMENT: nope");
+        reg.refuse_schema(id, "second reason");
+        assert_eq!(
+            reg.is_refused(id).as_deref(),
+            Some("INVALID_ARGUMENT: nope")
         );
-        assert_eq!(stream_index_for_key(&other, 7), idx);
+        match reg.get_or_register(&desc, ChannelType::Double) {
+            Err(AdmissionError::Refused(reason)) => assert!(reason.contains("nope"), "{reason}"),
+            other => panic!("expected refusal, got {other:?}"),
+        }
+        // Other types of the same channel are separate schemas.
+        assert!(reg.get_or_register(&desc, ChannelType::String).is_ok());
+    }
+
+    #[test]
+    fn lookup_schema_returns_descriptor_tags_and_type() {
+        let reg = registry(1);
+        let desc = ChannelDescriptor::with_tags("temp", [("unit", "c")]);
+        let (id, _) = reg.get_or_register(&desc, ChannelType::Int64).unwrap();
+        let meta = reg.lookup_schema(id).unwrap();
+        assert_eq!(meta.descriptor, desc);
+        assert_eq!(meta.tags.get("unit").map(String::as_str), Some("c"));
+        assert_eq!(meta.channel_type, ChannelType::Int64);
+        assert!(reg.lookup_schema(id + 1).is_none());
     }
 
     #[test]
@@ -279,9 +397,11 @@ mod tests {
             .unwrap();
         }
         assert_eq!(reg.schema_count_for_stream(0), MAX_SCHEMAS_PER_STREAM);
-        let err = reg
-            .get_or_register(&ChannelDescriptor::new("overflow"), ChannelType::Double)
-            .unwrap_err();
+        let err =
+            match reg.get_or_register(&ChannelDescriptor::new("overflow"), ChannelType::Double) {
+                Err(AdmissionError::BudgetExceeded(err)) => err,
+                other => panic!("expected budget error, got {other:?}"),
+            };
         assert!(err.contains("schema limit"), "{err}");
         // Existing schemas still resolve.
         assert!(reg
@@ -302,7 +422,8 @@ mod tests {
         let err = loop {
             match reg.get_or_register(&big_tags(registered), ChannelType::Double) {
                 Ok(_) => registered += 1,
-                Err(e) => break e,
+                Err(AdmissionError::BudgetExceeded(e)) => break e,
+                Err(e) => panic!("unexpected {e:?}"),
             }
             assert!(registered < MAX_SCHEMAS_PER_STREAM, "byte limit never hit");
         };

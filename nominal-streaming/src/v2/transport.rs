@@ -5,30 +5,54 @@
 //! so the tonic [`Endpoint`] connects to the origin derived from the Conjure base URL rather than
 //! to its `/api` path.
 
+use std::convert::Infallible;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
 use std::time::Duration;
 
 use conjure_object::BearerToken;
+use futures::Stream;
 use http::uri::Parts;
+use http::uri::PathAndQuery;
 use http::uri::Scheme;
 use http::Uri;
 use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::client::legacy::connect::HttpConnector;
-use nominal_api::tonic::nominal::channel_writer::v2::nominal_channel_writer_service_client::NominalChannelWriterServiceClient;
-use nominal_api::tonic::nominal::channel_writer::v2::WriteStreamRequest;
+use nominal_api::tonic::nominal::channel_writer::v2::DeclareSchemas;
+use nominal_api::tonic::nominal::channel_writer::v2::Schema;
 use nominal_api::tonic::nominal::channel_writer::v2::WriteStreamResponse;
+use prost::bytes::BufMut;
+use prost::bytes::Bytes;
+use prost::encoding::encode_key;
+use prost::encoding::encode_varint;
+use prost::encoding::encoded_len_varint;
+use prost::encoding::key_len;
+use prost::encoding::WireType;
+use prost::Message;
 use rustls_platform_verifier::BuilderVerifierExt;
 use tokio::sync::mpsc;
-use tokio_stream::wrappers::ReceiverStream;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+use tonic::client::Grpc;
+use tonic::codec::Codec;
 use tonic::codec::CompressionEncoding;
+use tonic::codec::DecodeBuf;
+use tonic::codec::Decoder;
+use tonic::codec::EncodeBuf;
+use tonic::codec::Encoder;
 use tonic::codec::Streaming;
 use tonic::codegen::Service;
 use tonic::metadata::Ascii;
 use tonic::metadata::MetadataValue;
+use tonic::service::interceptor::InterceptedService;
+use tonic::service::Interceptor;
 use tonic::transport::Channel;
 use tonic::transport::Endpoint;
+use tonic::GrpcMethod;
+use tonic::Status;
 use url::Url;
 
 use super::config::V2Compression;
@@ -154,16 +178,162 @@ pub(crate) fn build_tonic_channel(
         .connect_with_connector_lazy(connector))
 }
 
+const WRITE_STREAM_SERVICE: &str = "nominal.channel_writer.v2.NominalChannelWriterService";
+const WRITE_STREAM_METHOD: &str = "WriteStream";
+const WRITE_STREAM_PATH: &str =
+    "/nominal.channel_writer.v2.NominalChannelWriterService/WriteStream";
+
+const SEQUENCE_NUMBER_TAG: u32 = 1;
+const DECLARE_SCHEMAS_TAG: u32 = 2;
+const CHUNK_TAG: u32 = 3;
+
+/// The payload of a `WriteStreamRequest`, already prost-encoded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OutboundBody {
+    /// An encoded `DeclareSchemas`.
+    DeclareSchemas(Bytes),
+    /// An encoded `WriteChunk`.
+    Chunk(Bytes),
+}
+
+impl OutboundBody {
+    /// Encodes `schemas` as a `DeclareSchemas` body.
+    pub(crate) fn declare_schemas(schemas: Vec<Schema>) -> Self {
+        Self::DeclareSchemas(Bytes::from(DeclareSchemas { schemas }.encode_to_vec()))
+    }
+}
+
+/// A `WriteStreamRequest` whose payload was encoded ahead of time.
+///
+/// The codec writes the protobuf envelope around the pre-encoded payload, so a chunk is encoded
+/// once however often it is replayed and sending it only clones a reference-counted [`Bytes`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OutboundMessage {
+    pub sequence_number: u64,
+    pub body: OutboundBody,
+}
+
+impl OutboundMessage {
+    fn body_parts(&self) -> (u32, &Bytes) {
+        match &self.body {
+            OutboundBody::DeclareSchemas(bytes) => (DECLARE_SCHEMAS_TAG, bytes),
+            OutboundBody::Chunk(bytes) => (CHUNK_TAG, bytes),
+        }
+    }
+
+    /// Length of the equivalent encoded `WriteStreamRequest`.
+    pub(crate) fn encoded_len(&self) -> usize {
+        let (tag, bytes) = self.body_parts();
+        let sequence_number = if self.sequence_number == 0 {
+            0
+        } else {
+            key_len(SEQUENCE_NUMBER_TAG) + encoded_len_varint(self.sequence_number)
+        };
+        sequence_number + key_len(tag) + encoded_len_varint(bytes.len() as u64) + bytes.len()
+    }
+
+    /// Writes the bytes of the equivalent `WriteStreamRequest`, exactly as prost would.
+    pub(crate) fn encode(&self, buf: &mut impl BufMut) {
+        let (tag, bytes) = self.body_parts();
+        if self.sequence_number != 0 {
+            encode_key(SEQUENCE_NUMBER_TAG, WireType::Varint, buf);
+            encode_varint(self.sequence_number, buf);
+        }
+        encode_key(tag, WireType::LengthDelimited, buf);
+        encode_varint(bytes.len() as u64, buf);
+        buf.put_slice(bytes);
+    }
+}
+
+/// What the request stream hands to [`WriteStreamCodec`].
+#[derive(Debug)]
+pub(crate) enum Outbound {
+    Message(OutboundMessage),
+    /// The client abandoned the call. Encoding it fails on purpose: a failed request body is
+    /// what makes hyper reset the HTTP/2 stream instead of ending it normally.
+    Abort,
+}
+
+/// Writes requests as the bytes they already are; decodes responses with prost.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct WriteStreamCodec;
+
+impl Codec for WriteStreamCodec {
+    type Encode = Outbound;
+    type Decode = WriteStreamResponse;
+    type Encoder = RequestEncoder;
+    type Decoder = ResponseDecoder;
+
+    fn encoder(&mut self) -> Self::Encoder {
+        RequestEncoder
+    }
+
+    fn decoder(&mut self) -> Self::Decoder {
+        ResponseDecoder
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct RequestEncoder;
+
+impl Encoder for RequestEncoder {
+    type Item = Outbound;
+    type Error = Status;
+
+    fn encode(&mut self, item: Self::Item, dst: &mut EncodeBuf<'_>) -> Result<(), Self::Error> {
+        match item {
+            Outbound::Message(message) => {
+                // One exact reservation for a chunk instead of repeated growth.
+                dst.reserve(message.encoded_len());
+                message.encode(dst);
+                Ok(())
+            }
+            Outbound::Abort => Err(Status::cancelled("the call was abandoned by the client")),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct ResponseDecoder;
+
+impl Decoder for ResponseDecoder {
+    type Item = WriteStreamResponse;
+    type Error = Status;
+
+    fn decode(&mut self, src: &mut DecodeBuf<'_>) -> Result<Option<Self::Item>, Self::Error> {
+        WriteStreamResponse::decode(src)
+            .map(Some)
+            .map_err(|e| Status::internal(format!("malformed WriteStreamResponse: {e}")))
+    }
+}
+
+/// Adds the per-call metadata.
+///
+/// tonic strips `user-agent` (a reserved gRPC header) from metadata set on the request itself
+/// but keeps headers added by an interceptor; the channel then appends `tonic/<version>`.
+#[derive(Clone, Debug)]
+struct CallMetadata {
+    authorization: MetadataValue<Ascii>,
+    user_agent: MetadataValue<Ascii>,
+    ai_agent: MetadataValue<Ascii>,
+}
+
+impl Interceptor for CallMetadata {
+    fn call(&mut self, mut request: tonic::Request<()>) -> Result<tonic::Request<()>, Status> {
+        let metadata = request.metadata_mut();
+        metadata.insert("authorization", self.authorization.clone());
+        metadata.insert("user-agent", self.user_agent.clone());
+        metadata.insert(AI_AGENT_HEADER, self.ai_agent.clone());
+        Ok(request)
+    }
+}
+
 /// Opens channel-writer v2 `WriteStream` RPCs over a shared HTTP/2 [`Channel`].
 ///
 /// Cheap to clone: the channel is a shared handle and the metadata values are small.
 #[derive(Clone, Debug)]
 pub(crate) struct GrpcWriteStreamClient {
-    channel: Channel,
-    auth_header: MetadataValue<Ascii>,
-    user_agent: MetadataValue<Ascii>,
-    ai_agent: MetadataValue<Ascii>,
-    compression: V2Compression,
+    grpc: Grpc<InterceptedService<Channel, CallMetadata>>,
 }
 
 impl GrpcWriteStreamClient {
@@ -173,9 +343,9 @@ impl GrpcWriteStreamClient {
         agent: &ProductAgent,
         compression: V2Compression,
     ) -> Result<Self, String> {
-        let mut auth_header = MetadataValue::try_from(format!("Bearer {}", token.as_str()))
+        let mut authorization = MetadataValue::try_from(format!("Bearer {}", token.as_str()))
             .map_err(|_| "bearer token is not a valid gRPC metadata value".to_string())?;
-        auth_header.set_sensitive(true);
+        authorization.set_sensitive(true);
 
         let user_agent = MetadataValue::try_from(user_agent_value(agent))
             .map_err(|e| format!("invalid user agent metadata value: {e}"))?;
@@ -189,56 +359,150 @@ impl GrpcWriteStreamClient {
                     .map_err(|e| format!("invalid {AI_AGENT_HEADER} metadata value: {e}"))
             })?;
 
-        Ok(Self {
-            channel,
-            auth_header,
+        let metadata = CallMetadata {
+            authorization,
             user_agent,
             ai_agent,
-            compression,
-        })
+        };
+        let grpc = Grpc::new(InterceptedService::new(channel, metadata));
+        let grpc = match compression {
+            V2Compression::None => grpc,
+            V2Compression::Gzip => grpc.send_compressed(CompressionEncoding::Gzip),
+            V2Compression::Zstd => grpc.send_compressed(CompressionEncoding::Zstd),
+        };
+        Ok(Self { grpc })
     }
 
-    /// Opens a bidirectional `WriteStream` RPC that sends every request received on `outbound_rx`.
+    /// Opens a bidirectional `WriteStream` RPC that sends every message received on
+    /// `outbound_rx`. Must be called within a Tokio runtime.
     ///
-    /// Dropping every sender for `outbound_rx` half-closes the request stream. The returned future
-    /// resolves once the server sends response headers, which channel-writer may defer until it
-    /// answers the first request, so callers should be able to send requests while it is pending.
-    pub(crate) async fn open_stream(
+    /// The call is opened by a spawned task, so messages reach the wire before the server sends
+    /// response headers (channel-writer defers them until it answers the first request).
+    /// Dropping every sender for `outbound_rx` half-closes the request stream; dropping the
+    /// returned [`WriteStreamCall`] before the call ended resets it.
+    pub(crate) fn open_stream(
         &self,
-        outbound_rx: mpsc::Receiver<WriteStreamRequest>,
-    ) -> Result<Streaming<WriteStreamResponse>, Box<tonic::Status>> {
-        // tonic strips `user-agent` (a reserved gRPC header) from metadata set on the request
-        // itself, but keeps headers added by an interceptor; the channel then appends
-        // `tonic/<version>` to the value.
-        let auth_header = self.auth_header.clone();
-        let user_agent = self.user_agent.clone();
-        let ai_agent = self.ai_agent.clone();
-        #[allow(clippy::result_large_err)]
-        let add_metadata = move |mut request: tonic::Request<()>| {
-            let metadata = request.metadata_mut();
-            metadata.insert("authorization", auth_header.clone());
-            metadata.insert("user-agent", user_agent.clone());
-            metadata.insert(AI_AGENT_HEADER, ai_agent.clone());
-            Ok::<_, tonic::Status>(request)
-        };
+        outbound_rx: mpsc::Receiver<OutboundMessage>,
+    ) -> WriteStreamCall {
+        let (abandon, abandoned) = oneshot::channel();
+        let mut request = tonic::Request::new(Requests {
+            messages: outbound_rx,
+            abandoned,
+            done: false,
+        });
+        request
+            .extensions_mut()
+            .insert(GrpcMethod::new(WRITE_STREAM_SERVICE, WRITE_STREAM_METHOD));
 
-        let mut client =
-            NominalChannelWriterServiceClient::with_interceptor(self.channel.clone(), add_metadata);
-        match self.compression {
-            V2Compression::None => {}
-            V2Compression::Gzip => {
-                client = client.send_compressed(CompressionEncoding::Gzip);
+        let mut grpc = self.grpc.clone();
+        let opening = tokio::spawn(async move {
+            grpc.ready()
+                .await
+                .map_err(|e| Status::unavailable(format!("the gRPC channel is closed: {e}")))?;
+            let path = PathAndQuery::from_static(WRITE_STREAM_PATH);
+            let response = grpc.streaming(request, path, WriteStreamCodec).await?;
+            Ok(response.into_inner())
+        });
+
+        WriteStreamCall {
+            state: CallState::Opening(opening),
+            abandon: Some(abandon),
+        }
+    }
+}
+
+/// The request side of one call: the caller's messages, until the call is abandoned.
+struct Requests {
+    messages: mpsc::Receiver<OutboundMessage>,
+    /// Resolves (with an error) once the [`WriteStreamCall`] is dropped or has ended.
+    abandoned: oneshot::Receiver<Infallible>,
+    done: bool,
+}
+
+impl Stream for Requests {
+    type Item = Outbound;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.done {
+            return Poll::Ready(None);
+        }
+        // Checked before the queue: an abandoned call must not send what is still queued.
+        if Pin::new(&mut self.abandoned).poll(cx).is_ready() {
+            self.done = true;
+            return Poll::Ready(Some(Outbound::Abort));
+        }
+        match self.messages.poll_recv(cx) {
+            Poll::Ready(Some(message)) => Poll::Ready(Some(Outbound::Message(message))),
+            Poll::Ready(None) => {
+                self.done = true;
+                Poll::Ready(None)
             }
-            V2Compression::Zstd => {
-                client = client.send_compressed(CompressionEncoding::Zstd);
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+type OpeningCall = JoinHandle<Result<Streaming<WriteStreamResponse>, Status>>;
+
+enum CallState {
+    /// Connecting and waiting for the response headers.
+    Opening(OpeningCall),
+    Open(Box<Streaming<WriteStreamResponse>>),
+    Done,
+}
+
+/// The response side of one `WriteStream` call.
+///
+/// Dropping it before the call ended aborts the call: the request stream yields
+/// [`Outbound::Abort`], which makes hyper reset the HTTP/2 stream.
+pub(crate) struct WriteStreamCall {
+    state: CallState,
+    /// Dropping it tells [`Requests`] to abort the call.
+    abandon: Option<oneshot::Sender<Infallible>>,
+}
+
+impl WriteStreamCall {
+    /// Returns the next response, `Ok(None)` once the server ended the call cleanly, or the
+    /// terminal status. Cancel safe.
+    pub(crate) async fn next(&mut self) -> Result<Option<WriteStreamResponse>, Box<Status>> {
+        loop {
+            match &mut self.state {
+                CallState::Opening(opening) => match opening.await {
+                    Ok(Ok(streaming)) => self.state = CallState::Open(Box::new(streaming)),
+                    Ok(Err(status)) => return self.finish(Err(Box::new(status))),
+                    Err(e) => {
+                        let status = Status::unavailable(format!("the call was not opened: {e}"));
+                        return self.finish(Err(Box::new(status)));
+                    }
+                },
+                CallState::Open(streaming) => {
+                    return match streaming.message().await {
+                        Ok(Some(response)) => Ok(Some(response)),
+                        Ok(None) => self.finish(Ok(None)),
+                        Err(status) => self.finish(Err(Box::new(status))),
+                    };
+                }
+                CallState::Done => return Ok(None),
             }
         }
+    }
 
-        client
-            .write_stream(tonic::Request::new(ReceiverStream::new(outbound_rx)))
-            .await
-            .map(tonic::Response::into_inner)
-            .map_err(Box::new)
+    /// A call that is over must stop sending, whoever ended it.
+    fn finish(
+        &mut self,
+        last: Result<Option<WriteStreamResponse>, Box<Status>>,
+    ) -> Result<Option<WriteStreamResponse>, Box<Status>> {
+        self.state = CallState::Done;
+        self.abandon = None;
+        last
+    }
+}
+
+impl Drop for WriteStreamCall {
+    fn drop(&mut self) {
+        if let CallState::Opening(opening) = &self.state {
+            opening.abort();
+        }
     }
 }
 
@@ -255,7 +519,66 @@ fn user_agent_value(agent: &ProductAgent) -> String {
 
 #[cfg(test)]
 mod tests {
+    use nominal_api::tonic::nominal::channel_writer::v2::write_stream_request::Request;
+    use nominal_api::tonic::nominal::channel_writer::v2::ChannelType;
+    use nominal_api::tonic::nominal::channel_writer::v2::WriteChunk;
+    use nominal_api::tonic::nominal::channel_writer::v2::WriteStreamRequest;
+
     use super::*;
+
+    fn sample_schema(schema_id: u32) -> Schema {
+        Schema {
+            schema_id,
+            dataset_rid: "ri.catalog.main.dataset.test".to_string(),
+            session_name: None,
+            channel: format!("ch{schema_id}"),
+            tags: [("k".to_string(), "v".to_string())].into_iter().collect(),
+            r#type: ChannelType::Double as i32,
+            unit: None,
+        }
+    }
+
+    fn assert_matches_prost(message: &OutboundMessage, expected: &WriteStreamRequest) {
+        let mut encoded = Vec::new();
+        message.encode(&mut encoded);
+        assert_eq!(encoded.len(), message.encoded_len());
+        assert_eq!(encoded, expected.encode_to_vec());
+        assert_eq!(
+            &WriteStreamRequest::decode(encoded.as_slice()).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn outbound_chunk_encodes_like_prost() {
+        let chunk = WriteChunk::default();
+        let bytes = Bytes::from(chunk.encode_to_vec());
+        for sequence_number in [0, 1, 127, 128, 300, u64::MAX] {
+            let message = OutboundMessage {
+                sequence_number,
+                body: OutboundBody::Chunk(bytes.clone()),
+            };
+            let expected = WriteStreamRequest {
+                sequence_number,
+                request: Some(Request::Chunk(chunk.clone())),
+            };
+            assert_matches_prost(&message, &expected);
+        }
+    }
+
+    #[test]
+    fn outbound_declaration_encodes_like_prost() {
+        let schemas: Vec<Schema> = (1..=3).map(sample_schema).collect();
+        let message = OutboundMessage {
+            sequence_number: 42,
+            body: OutboundBody::declare_schemas(schemas.clone()),
+        };
+        let expected = WriteStreamRequest {
+            sequence_number: 42,
+            request: Some(Request::DeclareSchemas(DeclareSchemas { schemas })),
+        };
+        assert_matches_prost(&message, &expected);
+    }
 
     fn origin(url: &str) -> Uri {
         grpc_origin_from_api_url(url).unwrap()

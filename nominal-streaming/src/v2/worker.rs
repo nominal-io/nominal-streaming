@@ -1,35 +1,47 @@
 //! Single-owner task that drives one channel-writer v2 `WriteStream` (RFC §6.1, §6.4).
 //!
 //! Each stream in the pool is owned by exactly one tokio task running [`run_stream_owner`]. The
-//! task owns all per-stream state (ready chunks, the unacknowledged FIFO, declared schemas, flush
-//! waiters and reconnect backoff), so no locks are needed here. Producers only interact with it
-//! through the shared [`StreamBuffer`] and the [`StreamControl`] channel.
+//! task owns all per-stream state (ready chunks, the unacknowledged FIFO, declared and isolated
+//! schemas, flush waiters, retry counters and reconnect backoff), so no locks are needed here.
+//! Producers only interact with it through the shared [`StreamBuffer`] and the
+//! [`StreamControl`] channel.
 //!
 //! The event loop never awaits a gRPC send directly: it reserves a slot on the bounded outbound
 //! channel only while a message may be sent, and always keeps receiving responses as a branch of
 //! the same `select!`, so acknowledgments can always be read even when HTTP/2 flow control blocks
 //! outbound data (RFC §6.4 R2).
+//!
+//! Failures fall into three classes:
+//!
+//! 1. **Retried until `close_timeout`:** connection loss or EOF, lifetime `RESOURCE_EXHAUSTED`,
+//!    drain `UNAVAILABLE`, liveness timeout, and protocol violations (an out-of-order ack). The
+//!    call is closed and every unacknowledged chunk is replayed on a new call.
+//! 2. **Retried up to `max_chunk_retries`:** per-message rejections with a transient status and
+//!    authentication failures. Once retries are exhausted the affected chunks are resolved.
+//! 3. **Not retried:** `UNIMPLEMENTED` / `NOT_FOUND` calls, the head message of a call that ended
+//!    with `INVALID_ARGUMENT` or an oversized `RESOURCE_EXHAUSTED`, and permanent per-message
+//!    rejections.
+//!
+//! A chunk that is *resolved* without an acknowledgment is written to the file fallback when one
+//! is configured (on a blocking thread), or counted as lost; either way the listener is told.
 
+use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::future::pending;
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures::future::BoxFuture;
-use nominal_api::tonic::nominal::channel_writer::v2::write_stream_request::Request;
 use nominal_api::tonic::nominal::channel_writer::v2::write_stream_response::Response;
-use nominal_api::tonic::nominal::channel_writer::v2::DeclareSchemas;
 use nominal_api::tonic::nominal::channel_writer::v2::Rejected;
-use nominal_api::tonic::nominal::channel_writer::v2::WriteStreamRequest;
 use nominal_api::tonic::nominal::channel_writer::v2::WriteStreamResponse;
+use prost::bytes::Bytes;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::SendError;
 use tokio::sync::mpsc::OwnedPermit;
-use tokio::sync::oneshot;
 use tokio::time::Instant;
 use tokio::time::MissedTickBehavior;
-use tonic::codec::Streaming;
 use tonic::Code;
 use tonic::Status;
 use tracing::debug;
@@ -40,16 +52,25 @@ use tracing::warn;
 
 use super::budget::ByteBudget;
 use super::chunk_builder::build_chunks;
+use super::chunk_builder::ColumnarPoints;
 use super::chunk_builder::PreparedChunk;
 use super::chunk_builder::StreamBuffer;
 use super::config::V2StreamOpts;
 use super::config::MAX_SCHEMAS_PER_DECLARATION;
+use super::error::notify_listener;
 use super::error::ChannelPointCount;
 use super::error::V2StreamError;
 use super::error::V2StreamErrorKind;
+use super::fallback::spill_chunk_to_avro;
+use super::metrics::PointLoss;
 use super::metrics::V2StreamMetrics;
 use super::schema::PoolSchemaRegistry;
 use super::transport::GrpcWriteStreamClient;
+use super::transport::OutboundBody;
+use super::transport::OutboundMessage;
+use super::transport::WriteStreamCall;
+use super::DoneOnDrop;
+use crate::consumer::AvroFileConsumer;
 use crate::listener::NominalStreamListener;
 
 /// How long shutdown waits for channel-writer to finish the RPC after the client half-closes.
@@ -59,10 +80,11 @@ const MIN_DRAIN_INTERVAL: Duration = Duration::from_millis(1);
 
 /// Commands sent to a stream owner task.
 pub(crate) enum StreamControl {
-    /// Resolve the sender once every point buffered before this command has been acknowledged,
-    /// rejected or dropped.
-    Flush(oneshot::Sender<()>),
-    /// Send everything still buffered, then close the stream and exit.
+    /// Drop the ticket once every point buffered before this command has been acknowledged,
+    /// spilled, rejected or dropped.
+    Flush(DoneOnDrop),
+    /// Send everything still buffered, then close the stream and exit. Whatever is still
+    /// outstanding after `close_timeout` is spilled to the file fallback or dropped.
     Shutdown,
 }
 
@@ -75,6 +97,7 @@ pub(crate) struct StreamOwnerContext {
     pub budget: Arc<ByteBudget>,
     pub metrics: Arc<V2StreamMetrics>,
     pub listener: Arc<dyn NominalStreamListener>,
+    pub fallback: Option<AvroFileConsumer>,
     pub opts: V2StreamOpts,
     pub max_request_delay: Duration,
     pub control_rx: mpsc::UnboundedReceiver<StreamControl>,
@@ -84,17 +107,32 @@ pub(crate) struct StreamOwnerContext {
 ///
 /// Channel-writer also uses `RESOURCE_EXHAUSTED` for a clean stream lifetime expiry ("The stream
 /// reached its maximum lifetime; open a new stream"), which must not drop any message, so this
-/// matches only grpc-java's "gRPC message exceeds maximum size ..." style of message.
-pub(crate) fn is_oversized_message_status(status: &Status) -> bool {
+/// matches only grpc-java's "gRPC message exceeds maximum size" and grpc-core's "Received message
+/// larger than max" wording.
+pub(crate) fn says_message_too_large(status: &Status) -> bool {
     if status.code() != Code::ResourceExhausted {
         return false;
     }
     let message = status.message().to_ascii_lowercase();
-    message.contains("message")
-        && (message.contains("exceeds")
-            || message.contains("maximum size")
-            || message.contains("size limit"))
-        && !message.contains("lifetime")
+    message.contains("message exceeds maximum size")
+        || message.contains("received message larger than max")
+}
+
+/// Per-message rejection codes worth retrying (class 2).
+fn is_transient_rejection(code: Code) -> bool {
+    matches!(
+        code,
+        Code::ResourceExhausted
+            | Code::Unavailable
+            | Code::Internal
+            | Code::Aborted
+            | Code::DeadlineExceeded
+            | Code::Unknown
+    )
+}
+
+fn is_auth_code(code: Code) -> bool {
+    matches!(code, Code::Unauthenticated | Code::PermissionDenied)
 }
 
 /// Runs the owner task for one pooled stream until it is shut down and fully drained.
@@ -102,7 +140,49 @@ pub(crate) async fn run_stream_owner(ctx: StreamOwnerContext) {
     StreamOwner::new(ctx).run().await;
 }
 
-type OpenFuture = BoxFuture<'static, Result<Streaming<WriteStreamResponse>, Box<Status>>>;
+/// Small deterministic xorshift64 generator for backoff jitter.
+#[derive(Debug, Clone)]
+struct XorShift64(u64);
+
+impl XorShift64 {
+    fn seeded(stream_index: usize) -> Self {
+        // SplitMix-style scramble so neighbouring stream indexes diverge immediately.
+        let mut seed = (stream_index as u64)
+            .wrapping_add(1)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        seed ^= seed >> 31;
+        Self(if seed == 0 {
+            0x2545_f491_4f6c_dd1d
+        } else {
+            seed
+        })
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    /// Uniform in `[0, 1)`.
+    fn next_unit(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 / (1_u64 << 53) as f64
+    }
+
+    /// Scales `delay` by a uniform factor in `[0.5, 1.0]`.
+    fn jitter(&mut self, delay: Duration) -> Duration {
+        delay.mul_f64(0.5 + 0.5 * self.next_unit())
+    }
+}
+
+/// `initial * 2^(attempt - 1)`, capped at `max`.
+fn exponential_delay(initial: Duration, max: Duration, attempt: usize) -> Duration {
+    let exponent = attempt.saturating_sub(1).min(31) as u32;
+    initial.saturating_mul(1_u32 << exponent).min(max)
+}
 
 /// An unacknowledged message on the active stream.
 struct InFlightEntry {
@@ -116,34 +196,10 @@ enum InFlightKind {
     Chunk { chunk_id: u64, chunk: PreparedChunk },
 }
 
-/// The response half of a `WriteStream` call.
-struct Inbound {
-    /// The pending call. Channel-writer may not send response headers until it answers the first
-    /// request, so requests are sent while this is still pending.
-    opening: Option<OpenFuture>,
-    responses: Option<Streaming<WriteStreamResponse>>,
-}
-
-impl Inbound {
-    /// Returns the next response, `Ok(None)` when the server ends the stream cleanly, or the
-    /// terminal status. Cancel safe: the pending call and the response stream stay stored here.
-    async fn next(&mut self) -> Result<Option<WriteStreamResponse>, Box<Status>> {
-        if let Some(opening) = self.opening.as_mut() {
-            let result = opening.await;
-            self.opening = None;
-            self.responses = Some(result?);
-        }
-        match self.responses.as_mut() {
-            Some(responses) => responses.message().await.map_err(Box::new),
-            None => pending().await,
-        }
-    }
-}
-
-/// State of the currently open gRPC stream. Dropping it cancels the RPC.
+/// State of the currently open gRPC stream. Dropping it aborts the RPC.
 struct ActiveStream {
-    outbound_tx: mpsc::Sender<WriteStreamRequest>,
-    inbound: Inbound,
+    outbound_tx: mpsc::Sender<OutboundMessage>,
+    call: WriteStreamCall,
     declared_schemas: HashSet<u32>,
     /// True while a `DeclareSchemas` request is unacknowledged; no message is sent until it is
     /// answered, so chunks never reference a schema the server has not accepted.
@@ -154,26 +210,23 @@ struct ActiveStream {
     /// while acks keep arriving.
     last_progress_at: Instant,
     next_seq: u64,
-    /// True once the server accepted anything on this stream.
-    had_accepted: bool,
+    /// True once the server accepted a chunk (not just a declaration) on this call.
+    accepted_chunk: bool,
     /// Set when the outbound channel's receiver is gone; the response half reports why.
     outbound_closed: bool,
 }
 
 impl ActiveStream {
-    fn new(outbound_tx: mpsc::Sender<WriteStreamRequest>, opening: OpenFuture) -> Self {
+    fn new(outbound_tx: mpsc::Sender<OutboundMessage>, call: WriteStreamCall) -> Self {
         Self {
             outbound_tx,
-            inbound: Inbound {
-                opening: Some(opening),
-                responses: None,
-            },
+            call,
             declared_schemas: HashSet::new(),
             pending_declaration: false,
             unacked: VecDeque::new(),
             last_progress_at: Instant::now(),
             next_seq: 1,
-            had_accepted: false,
+            accepted_chunk: false,
             outbound_closed: false,
         }
     }
@@ -181,51 +234,133 @@ impl ActiveStream {
 
 #[derive(Clone, Copy, Debug)]
 enum ReconnectPolicy {
-    /// Clean end of stream (lifetime expiry, drain, EOF): reconnect at once if the stream had
-    /// made progress, otherwise back off.
+    /// Clean end of a call: reconnect at once if it accepted a chunk, otherwise back off.
     ImmediateIfAccepted,
     /// Transport, auth or protocol failure: always back off.
     Backoff,
 }
 
+/// How a failed schema declaration is retried.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeclarationFailure {
+    Transient,
+    Auth,
+    Permanent,
+}
+
+impl DeclarationFailure {
+    fn of(code: Option<Code>) -> Self {
+        match code {
+            Some(code) if is_auth_code(code) => Self::Auth,
+            Some(code) if is_transient_rejection(code) || code == Code::Cancelled => {
+                Self::Transient
+            }
+            _ => Self::Permanent,
+        }
+    }
+}
+
+/// Why a chunk is resolved without an acknowledgment.
+#[derive(Debug, Clone)]
+struct Outcome {
+    kind: V2StreamErrorKind,
+    loss: PointLoss,
+    message: String,
+    status_code: Option<i32>,
+}
+
+impl Outcome {
+    fn new(
+        kind: V2StreamErrorKind,
+        loss: PointLoss,
+        message: impl Into<String>,
+        status_code: Option<i32>,
+    ) -> Self {
+        Self {
+            kind,
+            loss,
+            message: message.into(),
+            status_code,
+        }
+    }
+}
+
+/// A chunk waiting to be spilled to the file fallback or counted as lost.
+struct PendingResolution {
+    chunk_id: u64,
+    chunk: PreparedChunk,
+    outcome: Outcome,
+}
+
 enum LoopEvent {
+    CloseDeadline,
     Response(Result<Option<WriteStreamResponse>, Box<Status>>),
     Control(Option<StreamControl>),
     LivenessExpired,
-    SendSlot(Result<OwnedPermit<WriteStreamRequest>, SendError<()>>),
+    SendSlot(Result<OwnedPermit<OutboundMessage>, SendError<()>>),
     DrainBuffer,
     ReconnectDue,
+    SendHoldExpired,
 }
 
 struct StreamOwner {
     ctx: StreamOwnerContext,
-    /// Chunks waiting to be sent, in `chunk_id` order. Replayed chunks return to the front.
+    /// Chunks waiting to be sent, in `chunk_id` order. Replayed and retried chunks return to the
+    /// front.
     ready_chunks: VecDeque<(u64, PreparedChunk)>,
     next_chunk_id: u64,
+    /// Chunks to spill or drop before the next loop iteration.
+    pending: Vec<PendingResolution>,
     /// Flush requests with the highest `chunk_id` they wait for, in ascending order.
-    flush_waiters: VecDeque<(u64, oneshot::Sender<()>)>,
+    flush_waiters: VecDeque<(u64, DoneOnDrop)>,
     shutting_down: bool,
+    /// When shutdown gives up and spills everything still outstanding.
+    close_deadline: Option<Instant>,
+    /// Set once the close deadline passed; the task then exits without draining the call.
+    aborted: bool,
     control_open: bool,
     active: Option<ActiveStream>,
     next_backoff: Duration,
     reconnect_at: Option<Instant>,
+    /// No message is sent before this instant (backoff after a retryable rejection).
+    send_hold_until: Option<Instant>,
     streams_opened: u64,
+    rng: XorShift64,
+    /// Schemas that are declared one per `DeclareSchemas` after a batch they were in failed.
+    isolate_schemas: HashSet<u32>,
+    /// Schemas of this stream that the server refused permanently. Only this task declares the
+    /// schemas pinned to its stream, so this mirrors the registry's refusals without locking.
+    refused_schemas: HashSet<u32>,
+    /// Transient or auth failures of a single-schema declaration, per schema.
+    declaration_retries: HashMap<u32, usize>,
+    /// Auth failures since a chunk was last accepted.
+    auth_failures: usize,
 }
 
 impl StreamOwner {
     fn new(ctx: StreamOwnerContext) -> Self {
         let next_backoff = ctx.opts.initial_reconnect_backoff;
+        let rng = XorShift64::seeded(ctx.stream_index);
         Self {
             ctx,
             ready_chunks: VecDeque::new(),
             next_chunk_id: 1,
+            pending: Vec::new(),
             flush_waiters: VecDeque::new(),
             shutting_down: false,
+            close_deadline: None,
+            aborted: false,
             control_open: true,
             active: None,
             next_backoff,
             reconnect_at: None,
+            send_hold_until: None,
             streams_opened: 0,
+            rng,
+            isolate_schemas: HashSet::new(),
+            refused_schemas: HashSet::new(),
+            declaration_retries: HashMap::new(),
+            auth_failures: 0,
         }
     }
 
@@ -242,10 +377,17 @@ impl StreamOwner {
             if self.shutting_down && !self.ctx.buffer.is_empty() {
                 self.drain_buffer();
             }
-            if self.is_finished() {
+            self.resolve_pending().await;
+            if self.aborted || self.is_finished() {
                 break;
             }
             self.maybe_connect();
+            if self
+                .send_hold_until
+                .is_some_and(|hold| hold <= Instant::now())
+            {
+                self.send_hold_until = None;
+            }
 
             let send_tx = if self.can_send() {
                 self.active.as_ref().map(|a| a.outbound_tx.clone())
@@ -256,16 +398,24 @@ impl StreamOwner {
             let liveness_deadline = self.active.as_ref().and_then(|a| {
                 (!a.unacked.is_empty()).then_some(a.last_progress_at + liveness_timeout)
             });
-            let reconnect_deadline = if self.active.is_none() && !self.ready_chunks.is_empty() {
+            let has_ready = !self.ready_chunks.is_empty();
+            let reconnect_deadline = if self.active.is_none() && has_ready {
                 self.reconnect_at
             } else {
                 None
             };
+            let hold_deadline = if self.active.is_some() && has_ready {
+                self.send_hold_until
+            } else {
+                None
+            };
+            let close_deadline = self.close_deadline;
             let control_open = self.control_open;
 
             let event = tokio::select! {
                 biased;
-                response = next_response(self.active.as_mut().map(|a| &mut a.inbound)) => {
+                () = sleep_until_opt(close_deadline) => LoopEvent::CloseDeadline,
+                response = next_response(self.active.as_mut().map(|a| &mut a.call)) => {
                     LoopEvent::Response(response)
                 }
                 control = self.ctx.control_rx.recv(), if control_open => {
@@ -276,13 +426,15 @@ impl StreamOwner {
                 () = self.ctx.buffer.notified() => LoopEvent::DrainBuffer,
                 _ = drain_tick.tick() => LoopEvent::DrainBuffer,
                 () = sleep_until_opt(reconnect_deadline) => LoopEvent::ReconnectDue,
+                () = sleep_until_opt(hold_deadline) => LoopEvent::SendHoldExpired,
             };
 
             match event {
+                LoopEvent::CloseDeadline => self.abort_and_spill(),
                 LoopEvent::Response(Ok(Some(response))) => self.handle_response(response),
                 LoopEvent::Response(Ok(None)) => self.handle_end_of_stream(),
                 LoopEvent::Response(Err(status)) => self.handle_stream_error(*status),
-                LoopEvent::Control(Some(StreamControl::Flush(tx))) => self.handle_flush(tx),
+                LoopEvent::Control(Some(StreamControl::Flush(ticket))) => self.handle_flush(ticket),
                 LoopEvent::Control(Some(StreamControl::Shutdown)) => self.begin_shutdown(),
                 LoopEvent::Control(None) => {
                     // Every handle is gone, so nobody can ask for a shutdown any more.
@@ -292,12 +444,13 @@ impl StreamOwner {
                 LoopEvent::LivenessExpired => self.handle_liveness_expired(),
                 LoopEvent::SendSlot(Ok(permit)) => self.send_next(permit),
                 LoopEvent::SendSlot(Err(_)) => self.handle_outbound_closed(),
-                LoopEvent::DrainBuffer => self.drain_buffer(),
-                // The next iteration reconnects.
-                LoopEvent::ReconnectDue => {}
+                LoopEvent::DrainBuffer => self.maybe_drain_buffer(),
+                // The next iteration reconnects or sends.
+                LoopEvent::ReconnectDue | LoopEvent::SendHoldExpired => {}
             }
         }
 
+        self.resolve_pending().await;
         self.finish().await;
     }
 
@@ -309,6 +462,7 @@ impl StreamOwner {
         self.shutting_down
             && self.ctx.buffer.is_empty()
             && self.ready_chunks.is_empty()
+            && self.pending.is_empty()
             && nothing_unacked
     }
 
@@ -317,6 +471,7 @@ impl StreamOwner {
             return false;
         };
         !self.ready_chunks.is_empty()
+            && self.send_hold_until.is_none()
             && !active.pending_declaration
             && !active.outbound_closed
             && active.unacked.len() < self.ctx.opts.max_in_flight_per_stream
@@ -335,8 +490,7 @@ impl StreamOwner {
 
         let capacity = self.ctx.opts.max_in_flight_per_stream.max(2) + 2;
         let (outbound_tx, outbound_rx) = mpsc::channel(capacity);
-        let client = self.ctx.client.clone();
-        let opening: OpenFuture = Box::pin(async move { client.open_stream(outbound_rx).await });
+        let call = self.ctx.client.open_stream(outbound_rx);
 
         if self.streams_opened > 0 {
             self.ctx.metrics.record_reconnect();
@@ -350,13 +504,13 @@ impl StreamOwner {
             budget_used_bytes = self.ctx.budget.used_bytes(),
             "opening v2 WriteStream"
         );
-        self.active = Some(ActiveStream::new(outbound_tx, opening));
+        self.active = Some(ActiveStream::new(outbound_tx, call));
     }
 
     /// Sends the next message with a reserved outbound slot: a schema declaration if the front
     /// chunk uses undeclared schemas, otherwise the front chunk itself.
-    fn send_next(&mut self, permit: OwnedPermit<WriteStreamRequest>) {
-        let Some(active) = self.active.as_mut() else {
+    fn send_next(&mut self, permit: OwnedPermit<OutboundMessage>) {
+        let Some(active) = self.active.as_ref() else {
             return;
         };
         let Some((_, front)) = self.ready_chunks.front() else {
@@ -364,89 +518,42 @@ impl StreamOwner {
         };
 
         let undeclared: Vec<u32> = front
-            .schemas_used
+            .schema_ids
             .iter()
             .copied()
             .filter(|schema_id| !active.declared_schemas.contains(schema_id))
-            .take(MAX_SCHEMAS_PER_DECLARATION)
             .collect();
 
         if !undeclared.is_empty() {
-            let mut schemas = Vec::with_capacity(undeclared.len());
-            let mut missing = Vec::new();
-            for &schema_id in &undeclared {
-                match self.ctx.registry.get_proto(schema_id) {
-                    Some(schema) => schemas.push(schema),
-                    None => missing.push(schema_id),
-                }
-            }
-            if !missing.is_empty() {
-                // Every chunk's schemas are registered before it is buffered, so this is a bug;
-                // drop the affected chunks rather than retrying the declaration forever.
-                error!(
-                    stream_index = self.ctx.stream_index,
-                    ?missing,
-                    "v2 schema ids missing from the registry; dropping chunks that use them"
-                );
-                drop(permit);
-                self.drop_ready_chunks_requiring(
-                    &missing,
-                    V2StreamErrorKind::ClientValidation,
-                    "schema missing from the client schema registry",
-                    None,
-                );
-                self.complete_ready_flushes();
-                return;
-            }
-
-            let seq = active.next_seq;
-            active.next_seq += 1;
-            permit.send(WriteStreamRequest {
-                sequence_number: seq,
-                request: Some(Request::DeclareSchemas(DeclareSchemas { schemas })),
-            });
-            trace!(
-                stream_index = self.ctx.stream_index,
-                seq,
-                schemas = undeclared.len(),
-                "sent v2 schema declaration"
-            );
-            let now = Instant::now();
-            if active.unacked.is_empty() {
-                active.last_progress_at = now;
-            }
-            active.pending_declaration = true;
-            active.unacked.push_back(InFlightEntry {
-                seq,
-                sent_at: now,
-                kind: InFlightKind::DeclareSchemas {
-                    schema_ids: undeclared,
-                },
-            });
+            self.send_declaration(permit, &undeclared);
             return;
         }
 
-        let Some((chunk_id, prepared)) = self.ready_chunks.pop_front() else {
+        let Some(active) = self.active.as_mut() else {
+            return;
+        };
+        let Some((chunk_id, chunk)) = self.ready_chunks.pop_front() else {
             return;
         };
         let seq = active.next_seq;
         active.next_seq += 1;
-        // The chunk stays in the unacknowledged FIFO for replay, so the request gets a copy.
-        permit.send(WriteStreamRequest {
+        // The chunk stays in the unacknowledged FIFO for replay; the request shares its bytes.
+        permit.send(OutboundMessage {
             sequence_number: seq,
-            request: Some(Request::Chunk(prepared.chunk.clone())),
+            body: OutboundBody::Chunk(chunk.encoded_chunk.clone()),
         });
         trace!(
             stream_index = self.ctx.stream_index,
             seq,
             chunk_id,
-            points = prepared.total_points,
-            bytes = prepared.encoded_bytes,
+            points = chunk.point_count,
+            bytes = chunk.encoded_bytes,
+            retry = chunk.retry_count,
             "sent v2 chunk"
         );
         self.ctx
             .metrics
-            .record_chunk_sent(prepared.total_points, prepared.encoded_bytes);
+            .record_chunk_sent(chunk.point_count, chunk.encoded_bytes);
         self.ctx.metrics.inc_in_flight_chunks();
         let now = Instant::now();
         if active.unacked.is_empty() {
@@ -455,10 +562,100 @@ impl StreamOwner {
         active.unacked.push_back(InFlightEntry {
             seq,
             sent_at: now,
-            kind: InFlightKind::Chunk {
-                chunk_id,
-                chunk: prepared,
-            },
+            kind: InFlightKind::Chunk { chunk_id, chunk },
+        });
+    }
+
+    /// Declares the front chunk's undeclared schemas: isolated schemas one at a time, the rest in
+    /// batches of up to [`MAX_SCHEMAS_PER_DECLARATION`].
+    fn send_declaration(&mut self, permit: OwnedPermit<OutboundMessage>, undeclared: &[u32]) {
+        if let Some(&refused) = undeclared
+            .iter()
+            .find(|id| self.refused_schemas.contains(id))
+        {
+            // Points buffered before the refusal; never declare the schema again.
+            drop(permit);
+            let reason = self
+                .ctx
+                .registry
+                .is_refused(refused)
+                .unwrap_or_else(|| "schema declaration refused".to_string());
+            self.resolve_ready_chunks_requiring(
+                &[refused],
+                Outcome::new(
+                    V2StreamErrorKind::DeclarationRejected,
+                    PointLoss::ServerRejected,
+                    format!("schema declaration refused: {reason}"),
+                    None,
+                ),
+            );
+            return;
+        }
+
+        let batch: Vec<u32> = if self.isolate_schemas.contains(&undeclared[0]) {
+            vec![undeclared[0]]
+        } else {
+            undeclared
+                .iter()
+                .copied()
+                .filter(|id| !self.isolate_schemas.contains(id))
+                .take(MAX_SCHEMAS_PER_DECLARATION)
+                .collect()
+        };
+
+        let mut schemas = Vec::with_capacity(batch.len());
+        let mut missing = Vec::new();
+        for &schema_id in &batch {
+            match self.ctx.registry.get_proto(schema_id) {
+                Some(schema) => schemas.push(schema),
+                None => missing.push(schema_id),
+            }
+        }
+        if !missing.is_empty() {
+            // Every chunk's schemas are registered before it is buffered, so this is a bug;
+            // resolve the affected chunks rather than retrying the declaration forever.
+            error!(
+                stream_index = self.ctx.stream_index,
+                ?missing,
+                "v2 schema ids missing from the registry; resolving chunks that use them"
+            );
+            drop(permit);
+            self.resolve_ready_chunks_requiring(
+                &missing,
+                Outcome::new(
+                    V2StreamErrorKind::ClientValidation,
+                    PointLoss::ClientRejected,
+                    "schema missing from the client schema registry",
+                    None,
+                ),
+            );
+            return;
+        }
+
+        let Some(active) = self.active.as_mut() else {
+            return;
+        };
+        let seq = active.next_seq;
+        active.next_seq += 1;
+        permit.send(OutboundMessage {
+            sequence_number: seq,
+            body: OutboundBody::declare_schemas(schemas),
+        });
+        trace!(
+            stream_index = self.ctx.stream_index,
+            seq,
+            schemas = batch.len(),
+            "sent v2 schema declaration"
+        );
+        let now = Instant::now();
+        if active.unacked.is_empty() {
+            active.last_progress_at = now;
+        }
+        active.pending_declaration = true;
+        active.unacked.push_back(InFlightEntry {
+            seq,
+            sent_at: now,
+            kind: InFlightKind::DeclareSchemas { schema_ids: batch },
         });
     }
 
@@ -473,6 +670,18 @@ impl StreamOwner {
         }
     }
 
+    /// The server answered something other than the head of the FIFO: close the call and replay.
+    fn handle_protocol_violation(&mut self, seq: u64, expected: Option<u64>, what: &str) {
+        error!(
+            stream_index = self.ctx.stream_index,
+            seq,
+            ?expected,
+            "v2 WriteStream {what} an unexpected sequence number; reconnecting"
+        );
+        self.teardown(ReconnectPolicy::Backoff);
+        self.complete_ready_flushes();
+    }
+
     fn handle_accepted(&mut self, sequence_numbers: Vec<u64>) {
         for seq in sequence_numbers {
             let Some(active) = self.active.as_mut() else {
@@ -480,34 +689,32 @@ impl StreamOwner {
             };
             let head_seq = active.unacked.front().map(|entry| entry.seq);
             if head_seq != Some(seq) {
-                error!(
-                    stream_index = self.ctx.stream_index,
-                    seq,
-                    expected = ?head_seq,
-                    "v2 WriteStream accepted an unexpected sequence number; reconnecting"
-                );
-                self.teardown(ReconnectPolicy::Backoff);
-                self.complete_ready_flushes();
+                self.handle_protocol_violation(seq, head_seq, "accepted");
                 return;
             }
             let Some(entry) = active.unacked.pop_front() else {
                 return;
             };
             active.last_progress_at = Instant::now();
-            active.had_accepted = true;
-            self.next_backoff = self.ctx.opts.initial_reconnect_backoff;
 
             match entry.kind {
                 InFlightKind::DeclareSchemas { schema_ids } => {
-                    let count = schema_ids.len();
-                    active.declared_schemas.extend(schema_ids);
                     active.pending_declaration = false;
-                    self.ctx.metrics.record_schemas_declared(count);
+                    self.ctx.metrics.record_schemas_declared(schema_ids.len());
+                    for schema_id in &schema_ids {
+                        self.isolate_schemas.remove(schema_id);
+                        self.declaration_retries.remove(schema_id);
+                    }
+                    active.declared_schemas.extend(schema_ids);
                 }
                 InFlightKind::Chunk { chunk, .. } => {
+                    active.accepted_chunk = true;
+                    // Only an accepted chunk proves the session healthy.
+                    self.next_backoff = self.ctx.opts.initial_reconnect_backoff;
+                    self.auth_failures = 0;
                     self.ctx.metrics.dec_in_flight_chunks();
                     self.ctx.metrics.record_chunk_acked(
-                        chunk.total_points,
+                        chunk.point_count,
                         chunk.encoded_bytes,
                         entry.sent_at.elapsed(),
                     );
@@ -532,29 +739,26 @@ impl StreamOwner {
         };
         let head_seq = active.unacked.front().map(|entry| entry.seq);
         if head_seq != Some(seq) {
-            error!(
-                stream_index = self.ctx.stream_index,
-                seq,
-                expected = ?head_seq,
-                "v2 WriteStream rejected an unexpected sequence number; reconnecting"
-            );
-            self.teardown(ReconnectPolicy::Backoff);
-            self.complete_ready_flushes();
+            self.handle_protocol_violation(seq, head_seq, "rejected");
             return;
         }
-        // Auth rejections are transient/session failures, not data errors: leave the entry at the
-        // head of `unacked` so `teardown` replays it and every subsequent unacked chunk in order.
-        if matches!(code, Some(Code::Unauthenticated | Code::PermissionDenied)) {
-            active.last_progress_at = Instant::now();
+        active.last_progress_at = Instant::now();
+        let head_is_chunk = matches!(
+            active.unacked.front().map(|entry| &entry.kind),
+            Some(InFlightKind::Chunk { .. })
+        );
+
+        // Auth rejections of a chunk are session failures, not data errors: leave the entry at
+        // the head of `unacked` so the teardown replays it and every later chunk in order.
+        if head_is_chunk && code.is_some_and(is_auth_code) {
             error!(
                 stream_index = self.ctx.stream_index,
                 seq,
                 ?code,
                 status_message = %message,
-                "channel-writer rejected a v2 message with an auth error; reconnecting to replay"
+                "channel-writer rejected a v2 chunk with an auth error; reconnecting to replay"
             );
-            self.report(V2StreamErrorKind::Auth, message, status_code, Vec::new());
-            self.teardown(ReconnectPolicy::Backoff);
+            self.handle_auth_failure(message, status_code);
             self.complete_ready_flushes();
             return;
         }
@@ -562,24 +766,21 @@ impl StreamOwner {
         let Some(entry) = active.unacked.pop_front() else {
             return;
         };
-        active.last_progress_at = Instant::now();
-
         match entry.kind {
             InFlightKind::DeclareSchemas { schema_ids } => {
                 active.pending_declaration = false;
-                error!(
+                warn!(
                     stream_index = self.ctx.stream_index,
                     seq,
                     ?code,
                     status_message = %message,
                     schemas = schema_ids.len(),
-                    "channel-writer rejected a v2 schema declaration; dropping chunks that use it"
+                    "channel-writer rejected a v2 schema declaration"
                 );
-                // Never re-declare a rejected schema: that would loop forever (RFC §6.4 case 5).
-                self.drop_ready_chunks_requiring(
+                self.handle_declaration_failure(
                     &schema_ids,
-                    V2StreamErrorKind::ServerRejected,
-                    &format!("schema declaration rejected: {message}"),
+                    DeclarationFailure::of(code),
+                    &message,
                     status_code,
                 );
             }
@@ -588,27 +789,179 @@ impl StreamOwner {
                 mut chunk,
             } => {
                 self.ctx.metrics.dec_in_flight_chunks();
-                self.ctx.metrics.record_chunk_rejected(chunk.total_points);
-                error!(
-                    stream_index = self.ctx.stream_index,
-                    seq,
-                    chunk_id,
-                    points = chunk.total_points,
-                    ?code,
-                    status_message = %message,
-                    "channel-writer rejected a v2 chunk; dropping it"
-                );
-                // A rejected chunk is never retried; dropping it releases its budget.
-                let affected = std::mem::take(&mut chunk.channel_point_counts);
-                self.report(
-                    V2StreamErrorKind::ServerRejected,
-                    format!("chunk rejected: {message}"),
-                    status_code,
-                    affected,
-                );
+                let transient = code.is_some_and(is_transient_rejection);
+                if transient && chunk.retry_count < self.ctx.opts.max_chunk_retries {
+                    chunk.retry_count += 1;
+                    let delay = self.rng.jitter(exponential_delay(
+                        self.ctx.opts.initial_reconnect_backoff,
+                        self.ctx.opts.max_reconnect_backoff,
+                        chunk.retry_count,
+                    ));
+                    warn!(
+                        stream_index = self.ctx.stream_index,
+                        seq,
+                        chunk_id,
+                        retry = chunk.retry_count,
+                        ?code,
+                        status_message = %message,
+                        ?delay,
+                        "channel-writer rejected a v2 chunk with a transient status; retrying"
+                    );
+                    self.ready_chunks.push_front((chunk_id, chunk));
+                    self.send_hold_until = Some(Instant::now() + delay);
+                } else {
+                    let message = if transient {
+                        format!(
+                            "chunk rejected after {} retries: {message}",
+                            chunk.retry_count
+                        )
+                    } else {
+                        format!("chunk rejected: {message}")
+                    };
+                    error!(
+                        stream_index = self.ctx.stream_index,
+                        seq,
+                        chunk_id,
+                        points = chunk.point_count,
+                        ?code,
+                        status_message = %message,
+                        "channel-writer rejected a v2 chunk; giving up on it"
+                    );
+                    self.queue_resolution(
+                        chunk_id,
+                        chunk,
+                        Outcome::new(
+                            V2StreamErrorKind::ServerRejected,
+                            PointLoss::ServerRejected,
+                            message,
+                            status_code,
+                        ),
+                    );
+                }
             }
         }
         self.complete_ready_flushes();
+    }
+
+    /// Handles a failed `DeclareSchemas` that is no longer in the FIFO.
+    ///
+    /// A failed batch only isolates its schemas, so the next attempts declare them one at a time
+    /// and find the culprit without losing anything. A single schema is retried with backoff for
+    /// transient and auth failures (never refused), and refused for good otherwise.
+    fn handle_declaration_failure(
+        &mut self,
+        schema_ids: &[u32],
+        failure: DeclarationFailure,
+        message: &str,
+        status_code: Option<i32>,
+    ) {
+        if schema_ids.len() > 1 {
+            info!(
+                stream_index = self.ctx.stream_index,
+                schemas = schema_ids.len(),
+                ?failure,
+                "isolating v2 schemas of a failed declaration to declare them one at a time"
+            );
+            self.isolate_schemas.extend(schema_ids.iter().copied());
+            return;
+        }
+        let Some(&schema_id) = schema_ids.first() else {
+            return;
+        };
+
+        if failure != DeclarationFailure::Permanent {
+            if failure == DeclarationFailure::Auth {
+                self.report(
+                    V2StreamErrorKind::Auth,
+                    format!("schema declaration failed: {message}"),
+                    status_code,
+                    Vec::new(),
+                    false,
+                );
+            }
+            let attempts = self.declaration_retries.entry(schema_id).or_insert(0);
+            *attempts += 1;
+            let attempts = *attempts;
+            if attempts <= self.ctx.opts.max_chunk_retries {
+                let delay = self.rng.jitter(exponential_delay(
+                    self.ctx.opts.initial_reconnect_backoff,
+                    self.ctx.opts.max_reconnect_backoff,
+                    attempts,
+                ));
+                self.send_hold_until = Some(Instant::now() + delay);
+                return;
+            }
+            // Retries exhausted: give up on the chunks waiting for it, but do not refuse the
+            // schema, so later points try again.
+            self.declaration_retries.remove(&schema_id);
+            let kind = if failure == DeclarationFailure::Auth {
+                V2StreamErrorKind::Auth
+            } else {
+                V2StreamErrorKind::DeclarationRejected
+            };
+            self.resolve_ready_chunks_requiring(
+                &[schema_id],
+                Outcome::new(
+                    kind,
+                    PointLoss::ServerRejected,
+                    format!("schema declaration failed after {attempts} attempts: {message}"),
+                    status_code,
+                ),
+            );
+            return;
+        }
+
+        error!(
+            stream_index = self.ctx.stream_index,
+            schema_id,
+            status_message = %message,
+            "channel-writer refused a v2 schema; it will not be declared again"
+        );
+        // Never re-declare a refused schema: that would loop forever (RFC §6.4 case 5).
+        self.ctx.registry.refuse_schema(schema_id, message);
+        self.refused_schemas.insert(schema_id);
+        self.isolate_schemas.remove(&schema_id);
+        self.declaration_retries.remove(&schema_id);
+        self.resolve_ready_chunks_requiring(
+            &[schema_id],
+            Outcome::new(
+                V2StreamErrorKind::DeclarationRejected,
+                PointLoss::ServerRejected,
+                format!("schema declaration refused: {message}"),
+                status_code,
+            ),
+        );
+    }
+
+    /// Counts an auth failure (class 2), replaying while retries remain and resolving every
+    /// outstanding chunk once they are exhausted.
+    fn handle_auth_failure(&mut self, message: String, status_code: Option<i32>) {
+        self.auth_failures += 1;
+        self.report(
+            V2StreamErrorKind::Auth,
+            message.clone(),
+            status_code,
+            Vec::new(),
+            false,
+        );
+        if self.auth_failures > self.ctx.opts.max_chunk_retries {
+            error!(
+                stream_index = self.ctx.stream_index,
+                failures = self.auth_failures,
+                "v2 auth failures exhausted max_chunk_retries; giving up on outstanding chunks"
+            );
+            self.auth_failures = 0;
+            let outcome = Outcome::new(
+                V2StreamErrorKind::Auth,
+                PointLoss::ServerRejected,
+                format!("authentication kept failing: {message}"),
+                status_code,
+            );
+            for (chunk_id, chunk) in self.take_all_outstanding() {
+                self.queue_resolution(chunk_id, chunk, outcome.clone());
+            }
+        }
+        self.teardown(ReconnectPolicy::Backoff);
     }
 
     fn handle_end_of_stream(&mut self) {
@@ -621,28 +974,42 @@ impl StreamOwner {
         self.complete_ready_flushes();
     }
 
-    /// Applies RFC §6.4 Client Rule 2 to a terminal stream status.
+    /// Applies RFC §6.4 Client Rule 2 and the retry classes to a terminal call status.
     fn handle_stream_error(&mut self, status: Status) {
         let code = status.code();
         if code == Code::InvalidArgument {
             self.drop_unacked_head(&status, V2StreamErrorKind::StreamValidationHeadDropped);
             self.teardown(ReconnectPolicy::ImmediateIfAccepted);
-        } else if is_oversized_message_status(&status) {
+        } else if says_message_too_large(&status) {
             self.drop_unacked_head(&status, V2StreamErrorKind::OversizedMessageHeadDropped);
             self.teardown(ReconnectPolicy::ImmediateIfAccepted);
-        } else if matches!(code, Code::Unauthenticated | Code::PermissionDenied) {
+        } else if is_auth_code(code) {
             error!(
                 stream_index = self.ctx.stream_index,
                 ?code,
                 status_message = status.message(),
                 "v2 WriteStream auth failure; reconnecting with backoff"
             );
-            self.report(
-                V2StreamErrorKind::Auth,
-                status.message(),
-                Some(code as i32),
-                Vec::new(),
+            self.handle_auth_failure(status.message().to_string(), Some(code as i32));
+        } else if matches!(code, Code::Unimplemented | Code::NotFound) {
+            error!(
+                stream_index = self.ctx.stream_index,
+                ?code,
+                status_message = status.message(),
+                "channel-writer cannot serve v2 WriteStream; giving up on outstanding chunks"
             );
+            let outcome = Outcome::new(
+                V2StreamErrorKind::StreamEnded,
+                PointLoss::ServerRejected,
+                format!(
+                    "v2 WriteStream unavailable ({code:?}): {}",
+                    status.message()
+                ),
+                Some(code as i32),
+            );
+            for (chunk_id, chunk) in self.take_all_outstanding() {
+                self.queue_resolution(chunk_id, chunk, outcome.clone());
+            }
             self.teardown(ReconnectPolicy::Backoff);
         } else if matches!(code, Code::ResourceExhausted | Code::Unavailable) {
             // Lifetime expiry or server drain.
@@ -665,8 +1032,9 @@ impl StreamOwner {
         self.complete_ready_flushes();
     }
 
-    /// Drops the head unacknowledged message, which the server blamed for ending the stream. It is
-    /// never replayed; the rest of the FIFO is replayed by the following teardown.
+    /// Takes the head unacknowledged message, which the server blamed for ending the stream. A
+    /// chunk is never replayed; a declaration is isolated or refused. The rest of the FIFO is
+    /// replayed by the following teardown.
     fn drop_unacked_head(&mut self, status: &Status, kind: V2StreamErrorKind) {
         let Some(active) = self.active.as_mut() else {
             return;
@@ -688,25 +1056,24 @@ impl StreamOwner {
         );
 
         match entry.kind {
-            InFlightKind::Chunk {
-                chunk_id,
-                mut chunk,
-            } => {
+            InFlightKind::Chunk { chunk_id, chunk } => {
                 self.ctx.metrics.dec_in_flight_chunks();
-                self.ctx.metrics.record_chunk_dropped(chunk.total_points);
                 error!(
                     stream_index = self.ctx.stream_index,
                     seq = entry.seq,
                     chunk_id,
-                    points = chunk.total_points,
+                    points = chunk.point_count,
                     ?kind,
                     code = ?status.code(),
                     status_message = status.message(),
                     metadata = ?status.metadata(),
-                    "dropping the head v2 chunk and replaying the rest"
+                    "giving up on the head v2 chunk and replaying the rest"
                 );
-                let affected = std::mem::take(&mut chunk.channel_point_counts);
-                self.report(kind, message, status_code, affected);
+                self.queue_resolution(
+                    chunk_id,
+                    chunk,
+                    Outcome::new(kind, PointLoss::HeadDropped, message, status_code),
+                );
             }
             InFlightKind::DeclareSchemas { schema_ids } => {
                 active.pending_declaration = false;
@@ -718,9 +1085,14 @@ impl StreamOwner {
                     code = ?status.code(),
                     status_message = status.message(),
                     metadata = ?status.metadata(),
-                    "dropping the head v2 schema declaration and the chunks that use it"
+                    "v2 schema declaration ended the stream"
                 );
-                self.drop_ready_chunks_requiring(&schema_ids, kind, &message, status_code);
+                self.handle_declaration_failure(
+                    &schema_ids,
+                    DeclarationFailure::Permanent,
+                    &message,
+                    status_code,
+                );
             }
         }
     }
@@ -750,13 +1122,22 @@ impl StreamOwner {
         }
     }
 
+    /// The next reconnect delay: the capped exponential backoff with `[0.5x, 1.0x]` jitter.
+    fn next_reconnect_delay(&mut self) -> Duration {
+        let base = self.next_backoff;
+        self.next_backoff = base
+            .saturating_mul(2)
+            .min(self.ctx.opts.max_reconnect_backoff);
+        self.rng.jitter(base)
+    }
+
     /// Closes the active stream, returns every unacknowledged chunk to the front of
     /// `ready_chunks` in its original order, and schedules the reconnect.
     fn teardown(&mut self, policy: ReconnectPolicy) {
         let Some(active) = self.active.take() else {
             return;
         };
-        let had_accepted = active.had_accepted;
+        let accepted_chunk = active.accepted_chunk;
         let mut replayed = 0_usize;
         // Unacknowledged declarations are dropped: the next stream declares schemas again.
         for entry in active.unacked.into_iter().rev() {
@@ -767,24 +1148,19 @@ impl StreamOwner {
                 replayed += 1;
             }
         }
-        // The rest of `active` (the outbound sender and the response half) is dropped when this
-        // function returns, which cancels the RPC.
+        // The outbound sender and the call were moved out of `active` above or are dropped here,
+        // which aborts the RPC.
 
-        let delay = if matches!(policy, ReconnectPolicy::ImmediateIfAccepted) && had_accepted {
+        let delay = if matches!(policy, ReconnectPolicy::ImmediateIfAccepted) && accepted_chunk {
             None
         } else {
-            let delay = self.next_backoff;
-            self.next_backoff = self
-                .next_backoff
-                .saturating_mul(2)
-                .min(self.ctx.opts.max_reconnect_backoff);
-            Some(delay)
+            Some(self.next_reconnect_delay())
         };
         self.reconnect_at = delay.map(|delay| Instant::now() + delay);
         debug!(
             stream_index = self.ctx.stream_index,
             ?policy,
-            had_accepted,
+            accepted_chunk,
             replayed,
             reconnect_delay = ?delay,
             budget_used_bytes = self.ctx.budget.used_bytes(),
@@ -792,36 +1168,144 @@ impl StreamOwner {
         );
     }
 
-    /// Drops every ready chunk that uses any of `schema_ids`, reporting each to the listener.
-    fn drop_ready_chunks_requiring(
-        &mut self,
-        schema_ids: &[u32],
-        kind: V2StreamErrorKind,
-        message: &str,
-        status_code: Option<i32>,
-    ) {
-        let ready = std::mem::take(&mut self.ready_chunks);
-        for (chunk_id, mut chunk) in ready {
-            if !chunk.schemas_used.iter().any(|id| schema_ids.contains(id)) {
-                self.ready_chunks.push_back((chunk_id, chunk));
-                continue;
-            }
-            match kind {
-                V2StreamErrorKind::ServerRejected => {
-                    self.ctx.metrics.record_chunk_rejected(chunk.total_points)
+    /// Removes every unacknowledged and ready chunk, oldest first.
+    fn take_all_outstanding(&mut self) -> Vec<(u64, PreparedChunk)> {
+        let mut outstanding = Vec::new();
+        if let Some(active) = self.active.as_mut() {
+            active.pending_declaration = false;
+            for entry in active.unacked.drain(..) {
+                if let InFlightKind::Chunk { chunk_id, chunk } = entry.kind {
+                    self.ctx.metrics.dec_in_flight_chunks();
+                    outstanding.push((chunk_id, chunk));
                 }
-                _ => self.ctx.metrics.record_chunk_dropped(chunk.total_points),
             }
-            warn!(
-                stream_index = self.ctx.stream_index,
-                chunk_id,
-                points = chunk.total_points,
-                ?kind,
-                "dropping v2 chunk that uses an undeclared schema"
-            );
-            let affected = std::mem::take(&mut chunk.channel_point_counts);
-            self.report(kind, message, status_code, affected);
         }
+        outstanding.extend(self.ready_chunks.drain(..));
+        outstanding
+    }
+
+    /// Resolves every ready chunk that uses any of `schema_ids`.
+    fn resolve_ready_chunks_requiring(&mut self, schema_ids: &[u32], outcome: Outcome) {
+        let ready = std::mem::take(&mut self.ready_chunks);
+        for (chunk_id, chunk) in ready {
+            if chunk.schema_ids.iter().any(|id| schema_ids.contains(id)) {
+                self.queue_resolution(chunk_id, chunk, outcome.clone());
+            } else {
+                self.ready_chunks.push_back((chunk_id, chunk));
+            }
+        }
+    }
+
+    fn queue_resolution(&mut self, chunk_id: u64, chunk: PreparedChunk, outcome: Outcome) {
+        self.pending.push(PendingResolution {
+            chunk_id,
+            chunk,
+            outcome,
+        });
+    }
+
+    /// Spills every pending chunk to the file fallback on a blocking thread (or counts it as
+    /// lost), reports it, and releases its budget.
+    async fn resolve_pending(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending);
+
+        let spilled: Option<Vec<Result<(), String>>> = match &self.ctx.fallback {
+            None => None,
+            Some(consumer) => {
+                let consumer = consumer.clone();
+                let registry = Arc::clone(&self.ctx.registry);
+                let encoded: Vec<Bytes> = pending
+                    .iter()
+                    .map(|p| p.chunk.encoded_chunk.clone())
+                    .collect();
+                let count = encoded.len();
+                let spill = tokio::task::spawn_blocking(move || {
+                    encoded
+                        .iter()
+                        .map(|chunk| {
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                spill_chunk_to_avro(&consumer, &registry, chunk)
+                            }))
+                            .unwrap_or_else(|_| {
+                                Err("file fallback panicked while writing chunk".to_string())
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                });
+                Some(match spill.await {
+                    Ok(results) => results,
+                    Err(e) => vec![Err(format!("the file fallback task failed: {e}")); count],
+                })
+            }
+        };
+
+        for (index, resolution) in pending.into_iter().enumerate() {
+            let PendingResolution {
+                chunk_id,
+                mut chunk,
+                outcome,
+            } = resolution;
+            match outcome.loss {
+                PointLoss::ServerRejected => self.ctx.metrics.record_chunk_rejected(),
+                PointLoss::ClientRejected | PointLoss::HeadDropped | PointLoss::DroppedOnClose => {
+                    self.ctx.metrics.record_chunk_dropped()
+                }
+            }
+            let points = chunk.point_count;
+            let affected = std::mem::take(&mut chunk.affected_channels);
+            match spilled.as_ref().and_then(|results| results.get(index)) {
+                Some(Ok(())) => {
+                    self.ctx.metrics.record_points_spilled(points);
+                    debug!(
+                        stream_index = self.ctx.stream_index,
+                        chunk_id,
+                        points,
+                        kind = ?outcome.kind,
+                        "spilled v2 chunk to the file fallback"
+                    );
+                    self.report(
+                        outcome.kind,
+                        outcome.message,
+                        outcome.status_code,
+                        affected,
+                        true,
+                    );
+                }
+                Some(Err(fallback_error)) => {
+                    self.ctx.metrics.record_points_lost(outcome.loss, points);
+                    error!(
+                        stream_index = self.ctx.stream_index,
+                        chunk_id,
+                        points,
+                        %fallback_error,
+                        "failed to spill v2 chunk to the file fallback; points lost"
+                    );
+                    self.report(
+                        V2StreamErrorKind::FallbackFailed,
+                        format!("{:?}: {}; {fallback_error}", outcome.kind, outcome.message),
+                        outcome.status_code,
+                        affected,
+                        false,
+                    );
+                }
+                None => {
+                    self.ctx.metrics.record_points_lost(outcome.loss, points);
+                    self.report(
+                        outcome.kind,
+                        outcome.message,
+                        outcome.status_code,
+                        affected,
+                        false,
+                    );
+                }
+            }
+            // Dropping the chunk releases its share of the byte budget.
+            drop(chunk);
+        }
+        self.complete_ready_flushes();
     }
 
     fn report(
@@ -830,15 +1314,17 @@ impl StreamOwner {
         message: impl Into<String>,
         status_code: Option<i32>,
         affected_channels: Vec<ChannelPointCount>,
+        spilled_to_fallback: bool,
     ) {
-        let error = V2StreamError::new(kind, message, status_code, affected_channels);
-        self.ctx.listener.on_v2_error(&error);
+        let error = V2StreamError::new(kind, message, status_code, affected_channels)
+            .with_spilled_to_fallback(spilled_to_fallback);
+        notify_listener(&*self.ctx.listener, &error);
     }
 
-    fn handle_flush(&mut self, tx: oneshot::Sender<()>) {
+    fn handle_flush(&mut self, ticket: DoneOnDrop) {
         self.drain_buffer();
         let watermark = self.next_chunk_id - 1;
-        self.flush_waiters.push_back((watermark, tx));
+        self.flush_waiters.push_back((watermark, ticket));
         self.complete_ready_flushes();
     }
 
@@ -846,18 +1332,102 @@ impl StreamOwner {
         if !self.shutting_down {
             debug!(
                 stream_index = self.ctx.stream_index,
+                close_timeout = ?self.ctx.opts.close_timeout,
                 "v2 stream owner shutting down"
             );
+            self.close_deadline = Some(Instant::now() + self.ctx.opts.close_timeout);
         }
         self.shutting_down = true;
         self.drain_buffer();
     }
 
-    /// Moves everything buffered so far into `ready_chunks` as protocol-valid chunks.
+    /// The close deadline passed: resolve everything still unacknowledged, ready, or buffered as
+    /// [`V2StreamErrorKind::CloseTimeout`] and stop without waiting for the server.
+    fn abort_and_spill(&mut self) {
+        let mut outstanding = self.take_all_outstanding();
+        if let Some((columns, permit)) = self.ctx.buffer.take() {
+            for chunk in build_chunks(
+                columns,
+                permit,
+                &self.ctx.registry,
+                self.ctx.opts.max_chunk_bytes,
+            ) {
+                outstanding.push((self.next_chunk_id, chunk));
+                self.next_chunk_id += 1;
+            }
+        }
+        warn!(
+            stream_index = self.ctx.stream_index,
+            chunks = outstanding.len(),
+            points = outstanding.iter().map(|(_, c)| c.point_count).sum::<usize>(),
+            close_timeout = ?self.ctx.opts.close_timeout,
+            fallback = self.ctx.fallback.is_some(),
+            "v2 stream did not drain within close_timeout; giving up on outstanding points"
+        );
+        let outcome = Outcome::new(
+            V2StreamErrorKind::CloseTimeout,
+            PointLoss::DroppedOnClose,
+            format!(
+                "v2 stream did not drain within the close timeout of {:?}",
+                self.ctx.opts.close_timeout
+            ),
+            None,
+        );
+        for (chunk_id, chunk) in outstanding {
+            self.queue_resolution(chunk_id, chunk, outcome.clone());
+        }
+        // Dropping the call resets the RPC instead of waiting for the server.
+        self.active = None;
+        self.aborted = true;
+    }
+
+    /// Drains the buffer unless enough chunks are already waiting; while a stream is backing
+    /// off, points keep coalescing into full-size chunks in its buffer instead.
+    fn maybe_drain_buffer(&mut self) {
+        if self.shutting_down || self.ready_chunks.len() < self.ctx.opts.max_ready_chunks_per_stream
+        {
+            self.drain_buffer();
+        }
+    }
+
+    /// Moves everything buffered so far into `ready_chunks` as protocol-valid chunks. Columns of
+    /// schemas refused since they were buffered are resolved instead.
     fn drain_buffer(&mut self) {
-        let Some((columns, permit)) = self.ctx.buffer.take() else {
+        let Some((mut columns, mut permit)) = self.ctx.buffer.take() else {
             return;
         };
+
+        if !self.refused_schemas.is_empty() {
+            let refused: BTreeMap<u32, ColumnarPoints> = self
+                .refused_schemas
+                .iter()
+                .filter_map(|id| columns.remove(id).map(|column| (*id, column)))
+                .collect();
+            if !refused.is_empty() {
+                // `build_chunks` resizes the permit to the chunks' exact size.
+                let refused_permit = permit.split_off(0);
+                for chunk in build_chunks(
+                    refused,
+                    refused_permit,
+                    &self.ctx.registry,
+                    self.ctx.opts.max_chunk_bytes,
+                ) {
+                    let chunk_id = self.next_chunk_id;
+                    self.next_chunk_id += 1;
+                    self.queue_resolution(
+                        chunk_id,
+                        chunk,
+                        Outcome::new(
+                            V2StreamErrorKind::DeclarationRejected,
+                            PointLoss::ServerRejected,
+                            "schema declaration was refused by the server",
+                            None,
+                        ),
+                    );
+                }
+            }
+        }
+
         let chunks = build_chunks(
             columns,
             permit,
@@ -882,25 +1452,31 @@ impl StreamOwner {
                 InFlightKind::DeclareSchemas { .. } => None,
             });
         let ready_ids = self.ready_chunks.iter().map(|(chunk_id, _)| *chunk_id);
-        let oldest_outstanding = unacked_ids.chain(ready_ids).min().unwrap_or(u64::MAX);
-        for tx in take_completed_waiters(&mut self.flush_waiters, oldest_outstanding) {
-            // The flusher may have stopped waiting.
-            let _ = tx.send(());
-        }
+        let pending_ids = self.pending.iter().map(|p| p.chunk_id);
+        let oldest_outstanding = unacked_ids
+            .chain(ready_ids)
+            .chain(pending_ids)
+            .min()
+            .unwrap_or(u64::MAX);
+        // Dropping a ticket completes that stream's share of the flush.
+        drop(take_completed_waiters(
+            &mut self.flush_waiters,
+            oldest_outstanding,
+        ));
     }
 
     async fn finish(&mut self) {
         if let Some(active) = self.active.take() {
             let ActiveStream {
                 outbound_tx,
-                mut inbound,
+                mut call,
                 ..
             } = active;
             // Dropping the only sender half-closes the request stream, so channel-writer can end
             // the RPC with OK.
             drop(outbound_tx);
             let drained = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, async {
-                while let Ok(Some(_)) = inbound.next().await {}
+                while let Ok(Some(_)) = call.next().await {}
             })
             .await;
             if drained.is_err() {
@@ -910,18 +1486,17 @@ impl StreamOwner {
                 );
             }
         }
-        for (_, tx) in self.flush_waiters.drain(..) {
-            let _ = tx.send(());
-        }
+        self.flush_waiters.clear();
         debug!(
             stream_index = self.ctx.stream_index,
+            aborted = self.aborted,
             "v2 stream owner stopped"
         );
     }
 }
 
 /// Pops the waiters whose watermark is below `oldest_outstanding`, the smallest `chunk_id` still
-/// unacknowledged or waiting to be sent (`u64::MAX` when none is).
+/// unacknowledged, waiting to be sent, or waiting to be resolved (`u64::MAX` when none is).
 fn take_completed_waiters<T>(waiters: &mut VecDeque<(u64, T)>, oldest_outstanding: u64) -> Vec<T> {
     let mut completed = Vec::new();
     while let Some((watermark, _)) = waiters.front() {
@@ -936,17 +1511,17 @@ fn take_completed_waiters<T>(waiters: &mut VecDeque<(u64, T)>, oldest_outstandin
 }
 
 async fn next_response(
-    inbound: Option<&mut Inbound>,
+    call: Option<&mut WriteStreamCall>,
 ) -> Result<Option<WriteStreamResponse>, Box<Status>> {
-    match inbound {
-        Some(inbound) => inbound.next().await,
+    match call {
+        Some(call) => call.next().await,
         None => pending().await,
     }
 }
 
 async fn reserve_slot(
-    tx: Option<mpsc::Sender<WriteStreamRequest>>,
-) -> Result<OwnedPermit<WriteStreamRequest>, SendError<()>> {
+    tx: Option<mpsc::Sender<OutboundMessage>>,
+) -> Result<OwnedPermit<OutboundMessage>, SendError<()>> {
     match tx {
         Some(tx) => tx.reserve_owned().await,
         None => pending().await,
@@ -965,33 +1540,106 @@ mod tests {
     use super::*;
 
     #[test]
-    fn oversized_message_status_matches_grpc_java_message() {
+    fn message_too_large_matches_grpc_wording() {
         let status =
             Status::resource_exhausted("gRPC message exceeds maximum size 52428800: 60000000");
-        assert!(is_oversized_message_status(&status));
+        assert!(says_message_too_large(&status));
 
-        let status = Status::resource_exhausted("Message size limit exceeded");
-        assert!(is_oversized_message_status(&status));
+        let status =
+            Status::resource_exhausted("Received message larger than max (60000000 vs. 52428800)");
+        assert!(says_message_too_large(&status));
     }
 
     #[test]
-    fn lifetime_expiry_is_not_oversized() {
+    fn lifetime_expiry_and_vague_wording_are_not_oversized() {
         let status = Status::resource_exhausted(
             "The stream reached its maximum lifetime; open a new stream",
         );
-        assert!(!is_oversized_message_status(&status));
+        assert!(!says_message_too_large(&status));
 
         let status = Status::resource_exhausted("message exceeds the stream lifetime");
-        assert!(!is_oversized_message_status(&status));
+        assert!(!says_message_too_large(&status));
+
+        let status = Status::resource_exhausted("Message size limit exceeded");
+        assert!(!says_message_too_large(&status));
     }
 
     #[test]
     fn oversized_requires_resource_exhausted() {
         let status = Status::invalid_argument("gRPC message exceeds maximum size 52428800");
-        assert!(!is_oversized_message_status(&status));
+        assert!(!says_message_too_large(&status));
 
         let status = Status::unavailable("gRPC message exceeds maximum size 52428800");
-        assert!(!is_oversized_message_status(&status));
+        assert!(!says_message_too_large(&status));
+    }
+
+    #[test]
+    fn classifies_rejection_codes() {
+        for code in [
+            Code::ResourceExhausted,
+            Code::Unavailable,
+            Code::Internal,
+            Code::Aborted,
+            Code::DeadlineExceeded,
+            Code::Unknown,
+        ] {
+            assert!(is_transient_rejection(code), "{code:?}");
+            assert_eq!(
+                DeclarationFailure::of(Some(code)),
+                DeclarationFailure::Transient
+            );
+        }
+        assert_eq!(
+            DeclarationFailure::of(Some(Code::Cancelled)),
+            DeclarationFailure::Transient
+        );
+        for code in [Code::Unauthenticated, Code::PermissionDenied] {
+            assert!(is_auth_code(code));
+            assert_eq!(DeclarationFailure::of(Some(code)), DeclarationFailure::Auth);
+        }
+        for code in [
+            Code::InvalidArgument,
+            Code::FailedPrecondition,
+            Code::AlreadyExists,
+        ] {
+            assert!(!is_transient_rejection(code));
+            assert_eq!(
+                DeclarationFailure::of(Some(code)),
+                DeclarationFailure::Permanent
+            );
+        }
+        assert_eq!(DeclarationFailure::of(None), DeclarationFailure::Permanent);
+    }
+
+    #[test]
+    fn jitter_stays_within_half_to_full_delay_and_is_deterministic() {
+        let delay = Duration::from_millis(1_000);
+        let mut a = XorShift64::seeded(3);
+        let mut b = XorShift64::seeded(3);
+        let mut other = XorShift64::seeded(4);
+        let mut differs = false;
+        for _ in 0..1_000 {
+            let jittered = a.jitter(delay);
+            assert!(jittered >= delay / 2 && jittered <= delay, "{jittered:?}");
+            assert_eq!(jittered, b.jitter(delay));
+            differs |= jittered != other.jitter(delay);
+        }
+        assert!(
+            differs,
+            "different streams must not share a jitter sequence"
+        );
+    }
+
+    #[test]
+    fn exponential_delay_doubles_and_caps() {
+        let initial = Duration::from_millis(100);
+        let max = Duration::from_secs(1);
+        assert_eq!(exponential_delay(initial, max, 0), initial);
+        assert_eq!(exponential_delay(initial, max, 1), initial);
+        assert_eq!(exponential_delay(initial, max, 2), initial * 2);
+        assert_eq!(exponential_delay(initial, max, 4), initial * 8);
+        assert_eq!(exponential_delay(initial, max, 5), max);
+        assert_eq!(exponential_delay(initial, max, 1_000), max);
     }
 
     #[test]

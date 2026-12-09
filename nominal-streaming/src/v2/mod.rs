@@ -1,20 +1,27 @@
-//! Channel-writer v2 bidirectional gRPC `WriteStream` transport (Pass 1).
+//! Channel-writer v2 bidirectional gRPC `WriteStream` transport.
 //!
-//! This module implements the minimal async core described in the v2 streaming RFC:
+//! This module implements the async core described in the v2 streaming RFC:
 //! - Direct columnar accumulation (`ChannelData` / `PointData`), bypassing v1 `WriteRequestNominal`
+//! - Chunks encoded once into `Bytes` and written by a custom tonic codec, so replays never
+//!   re-encode or deep-clone a chunk
 //! - Fixed stream pool (`K` streams) sharing one HTTP/2 tonic `Channel` with platform TLS
 //! - Single-owner tokio task per stream (no shared locks between send and receive halves)
-//! - Deterministic schema key (`channel + tags + type`, no unit) hashed across streams, enforcing
-//!   the 1,000-schema / 8 MiB per-stream budget at `push()` / `enqueue()` time
+//! - Schema key (`channel + tags + type`, no unit) pinned to the least-loaded stream when first
+//!   seen, enforcing the 1,000-schema / 8 MiB per-stream budget at `push()` / `enqueue()` time
 //! - Client-side `buf.validate` pre-validation and prost `encoded_len()` chunk byte capping
 //! - Global in-memory byte budget with blocking backpressure and RAII permit accounting
-//! - Pipelined unacknowledged FIFO, declare-before-use, head-drop containment on stream-ending
-//!   `INVALID_ARGUMENT` / oversized `RESOURCE_EXHAUSTED`, and reconnect + replay on stream end
+//! - Pipelined unacknowledged FIFO, declare-before-use with one-at-a-time isolation of failed
+//!   declarations and permanent refusal, head-drop containment on stream-ending
+//!   `INVALID_ARGUMENT` / oversized `RESOURCE_EXHAUSTED`, bounded retries of transient
+//!   rejections and auth failures, and reconnect + replay with jittered backoff
+//! - A close deadline after which outstanding points are written to the optional Avro file
+//!   fallback (or counted as dropped)
 
 mod budget;
 mod chunk_builder;
 mod config;
 mod error;
+mod fallback;
 mod metrics;
 mod schema;
 mod transport;
@@ -37,12 +44,15 @@ use parking_lot::Mutex;
 use tokio::runtime::Handle;
 use tokio::runtime::RuntimeFlavor;
 use tokio::sync::mpsc;
-use tokio::sync::oneshot;
+use tokio::sync::Notify;
 use tracing::debug;
 
 use self::budget::ByteBudget;
 use self::chunk_builder::StreamBuffer;
+use self::error::notify_listener;
+use self::metrics::PointLoss;
 use self::metrics::V2StreamMetrics;
+use self::schema::AdmissionError;
 use self::schema::PoolSchemaRegistry;
 use self::transport::build_tonic_channel;
 use self::transport::grpc_origin_from_api_url;
@@ -56,6 +66,7 @@ use self::worker::run_stream_owner;
 use self::worker::StreamControl;
 use self::worker::StreamOwnerContext;
 use crate::client::ProductAgent;
+use crate::consumer::AvroFileConsumer;
 use crate::listener::NominalStreamListener;
 use crate::stream::batching::points_len;
 use crate::types::ChannelDescriptor;
@@ -71,9 +82,12 @@ pub use self::metrics::V2StreamMetricsSnapshot;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Counts down outstanding parties (stream tasks, or a flush's per-stream tickets) and wakes
+/// both blocking and async waiters once all are done.
 struct CompletionLatch {
     remaining: Mutex<usize>,
     condvar: Condvar,
+    notify: Notify,
 }
 
 impl CompletionLatch {
@@ -81,6 +95,7 @@ impl CompletionLatch {
         Arc::new(Self {
             remaining: Mutex::new(count),
             condvar: Condvar::new(),
+            notify: Notify::new(),
         })
     }
 
@@ -89,28 +104,63 @@ impl CompletionLatch {
         *remaining = remaining.saturating_sub(1);
         if *remaining == 0 {
             self.condvar.notify_all();
+            drop(remaining);
+            self.notify.notify_waiters();
         }
     }
 
-    fn wait_blocking(&self) {
+    fn is_done(&self) -> bool {
+        *self.remaining.lock() == 0
+    }
+
+    /// Blocks until done or until `timeout` elapses (`None` waits forever). Returns whether done.
+    fn wait_blocking(&self, timeout: Option<Duration>) -> bool {
+        let deadline = timeout.map(|timeout| std::time::Instant::now() + timeout);
         let wait = || {
             let mut remaining = self.remaining.lock();
             while *remaining > 0 {
-                self.condvar.wait(&mut remaining);
+                match deadline {
+                    Some(deadline) => {
+                        if self
+                            .condvar
+                            .wait_until(&mut remaining, deadline)
+                            .timed_out()
+                        {
+                            return *remaining == 0;
+                        }
+                    }
+                    None => self.condvar.wait(&mut remaining),
+                }
             }
+            true
         };
 
         if let Ok(handle) = Handle::try_current() {
             if handle.runtime_flavor() == RuntimeFlavor::MultiThread {
-                tokio::task::block_in_place(wait);
-                return;
+                return tokio::task::block_in_place(wait);
             }
         }
-        wait();
+        wait()
+    }
+
+    /// Waits until done.
+    async fn wait_async(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            // Register before checking so a `done_one` in between is not missed.
+            notified.as_mut().enable();
+            if self.is_done() {
+                return;
+            }
+            notified.await;
+        }
     }
 }
 
-struct DoneOnDrop(Arc<CompletionLatch>);
+/// Counts one party of a [`CompletionLatch`] as done when dropped, so a stream task that exits
+/// or is dropped by a shut-down runtime can never strand a waiter.
+pub(crate) struct DoneOnDrop(Arc<CompletionLatch>);
 
 impl Drop for DoneOnDrop {
     fn drop(&mut self) {
@@ -145,6 +195,7 @@ impl V2Backend {
         max_points_per_record: usize,
         max_request_delay: Duration,
         listener: Arc<dyn NominalStreamListener>,
+        fallback: Option<AvroFileConsumer>,
     ) -> Result<Self, String> {
         let origin = grpc_origin_from_api_url(base_api_url)?;
         // `connect_with_connector_lazy` spawns tonic's connection driver on the ambient Tokio
@@ -163,6 +214,7 @@ impl V2Backend {
             max_points_per_record,
             max_request_delay,
             listener,
+            fallback,
         )
     }
 
@@ -177,6 +229,7 @@ impl V2Backend {
         max_points_per_record: usize,
         max_request_delay: Duration,
         listener: Arc<dyn NominalStreamListener>,
+        fallback: Option<AvroFileConsumer>,
     ) -> Result<Self, String> {
         opts.validate().map_err(str::to_string)?;
         let dataset_rid_str = dataset_rid.as_str();
@@ -202,6 +255,7 @@ impl V2Backend {
                 budget: Arc::clone(&budget),
                 metrics: Arc::clone(&metrics),
                 listener: Arc::clone(&listener),
+                fallback: fallback.clone(),
                 opts: opts.clone(),
                 max_request_delay,
                 control_rx,
@@ -277,9 +331,20 @@ impl V2Backend {
             .get_or_register(channel_descriptor, channel_type)
         {
             Ok(pair) => pair,
-            Err(reason) => {
+            Err(AdmissionError::BudgetExceeded(reason)) => {
                 self.report_client_error(
                     V2StreamErrorKind::SchemaBudgetExceeded,
+                    reason,
+                    channel_descriptor,
+                    count,
+                );
+                return;
+            }
+            Err(AdmissionError::Refused(reason)) => {
+                // Fail fast: the schema is never declared again and holds no byte budget
+                // (it still counts toward the per-stream schema limit).
+                self.report_client_error(
+                    V2StreamErrorKind::DeclarationRejected,
                     reason,
                     channel_descriptor,
                     count,
@@ -305,45 +370,44 @@ impl V2Backend {
         }
     }
 
-    /// Flushes all buffered points across every stream in the pool and waits until every point
-    /// enqueued prior to this call has been acknowledged (or permanently rejected/dropped).
-    pub(crate) async fn flush_async(&self) {
-        let mut receivers = Vec::with_capacity(self.controls.len());
+    /// Asks every stream to flush, returning the latch that completes once all of them have
+    /// resolved every point enqueued before this call.
+    fn request_flush(&self) -> Arc<CompletionLatch> {
+        let latch = CompletionLatch::new(self.controls.len());
         for (idx, control) in self.controls.iter().enumerate() {
-            let (tx, rx) = oneshot::channel();
-            if control.send(StreamControl::Flush(tx)).is_ok() {
+            // A stream that already exited drops the returned ticket, counting itself done.
+            let ticket = DoneOnDrop(Arc::clone(&latch));
+            if control.send(StreamControl::Flush(ticket)).is_ok() {
                 self.buffers[idx].wake();
-                receivers.push(rx);
             }
         }
-        for rx in receivers {
-            let _ = rx.await;
-        }
+        latch
+    }
+
+    /// Flushes all buffered points across every stream in the pool and waits, up to
+    /// `close_timeout`, until every point enqueued prior to this call has been acknowledged,
+    /// spilled to the file fallback, or rejected/dropped.
+    pub(crate) async fn flush_async(&self) {
+        self.flush_async_with_timeout(self.opts.close_timeout).await;
+    }
+
+    /// [`Self::flush_async`] with an explicit timeout. Returns `true` if the flush completed
+    /// before `timeout`.
+    pub(crate) async fn flush_async_with_timeout(&self, timeout: Duration) -> bool {
+        let latch = self.request_flush();
+        tokio::time::timeout(timeout, latch.wait_async())
+            .await
+            .is_ok()
     }
 
     /// Blocking variant of [`Self::flush_async`].
     pub(crate) fn flush_blocking(&self) {
-        let mut receivers = Vec::with_capacity(self.controls.len());
-        for (idx, control) in self.controls.iter().enumerate() {
-            let (tx, rx) = oneshot::channel();
-            if control.send(StreamControl::Flush(tx)).is_ok() {
-                self.buffers[idx].wake();
-                receivers.push(rx);
-            }
-        }
-        if receivers.is_empty() {
-            return;
-        }
-        let wait = move || {
-            let _ = futures::executor::block_on(futures::future::join_all(receivers));
-        };
-        if let Ok(handle) = Handle::try_current() {
-            if handle.runtime_flavor() == RuntimeFlavor::MultiThread {
-                tokio::task::block_in_place(wait);
-                return;
-            }
-        }
-        wait();
+        self.flush_blocking_with_timeout(self.opts.close_timeout);
+    }
+
+    /// Blocking variant of [`Self::flush_async_with_timeout`].
+    pub(crate) fn flush_blocking_with_timeout(&self, timeout: Duration) -> bool {
+        self.request_flush().wait_blocking(Some(timeout))
     }
 
     pub(crate) fn metrics_snapshot(&self) -> V2StreamMetricsSnapshot {
@@ -362,7 +426,9 @@ impl V2Backend {
             let _ = control.send(StreamControl::Shutdown);
             self.buffers[idx].wake();
         }
-        self.completion.wait_blocking();
+        // Each stream enforces `close_timeout` itself: past it, whatever is still outstanding is
+        // spilled to the file fallback (or dropped) and the stream exits promptly.
+        self.completion.wait_blocking(None);
     }
 
     fn report_client_error(
@@ -372,7 +438,8 @@ impl V2Backend {
         channel: &ChannelDescriptor,
         points: usize,
     ) {
-        self.metrics.record_client_validation_rejected(points);
+        self.metrics
+            .record_points_lost(PointLoss::ClientRejected, points);
         let err = V2StreamError::new(
             kind,
             message,
@@ -382,7 +449,7 @@ impl V2Backend {
                 points,
             }],
         );
-        self.listener.on_v2_error(&err);
+        notify_listener(&*self.listener, &err);
     }
 }
 
