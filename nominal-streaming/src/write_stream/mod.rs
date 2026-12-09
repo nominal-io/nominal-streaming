@@ -47,6 +47,9 @@
 //! | `metrics` | Counters and the ack-latency histogram |
 
 mod accounting;
+/// Unstable, for this crate's benchmark examples only. Not part of the public API.
+#[doc(hidden)]
+pub mod bench_support;
 mod budget;
 mod chunk;
 #[cfg(test)]
