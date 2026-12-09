@@ -20,7 +20,7 @@ http-body = "1"
 hyper-rustls = { version = "0.27", default-features = false, features = ["http2", "logging", "ring", "tls12"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "tokio"] }
 nominal-api = "0.1558.0"
-parking_lot = "0.13"
+parking_lot = "0.12"
 prost = "0.13"
 reqwest = "0.13.4"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
