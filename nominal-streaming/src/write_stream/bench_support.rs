@@ -207,9 +207,17 @@ mod tests {
         })
     }
 
-    fn flush_of(channels: std::ops::Range<usize>, points: usize) -> HashMap<ChannelDescriptor, PointsType> {
+    fn flush_of(
+        channels: std::ops::Range<usize>,
+        points: usize,
+    ) -> HashMap<ChannelDescriptor, PointsType> {
         channels
-            .map(|i| (ChannelDescriptor::new(format!("ch_{i}")), doubles(points, 0)))
+            .map(|i| {
+                (
+                    ChannelDescriptor::new(format!("ch_{i}")),
+                    doubles(points, 0),
+                )
+            })
             .collect()
     }
 
@@ -270,7 +278,10 @@ mod tests {
             let decoded = DeclareSchemas::decode(declaration.encoded.as_ref()).unwrap();
             assert_eq!(decoded.schemas.len(), declaration.schemas);
             for schema in decoded.schemas {
-                assert!(declared.insert(schema.schema_id), "a schema is declared twice");
+                assert!(
+                    declared.insert(schema.schema_id),
+                    "a schema is declared twice"
+                );
             }
         }
         assert_eq!(declared.len(), 250);

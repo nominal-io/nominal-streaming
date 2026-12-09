@@ -139,15 +139,6 @@ pub enum BufferMode {
     PerStream,
 }
 
-impl BufferMode {
-    pub fn name(self) -> &'static str {
-        match self {
-            BufferMode::Total => "total",
-            BufferMode::PerStream => "per-stream",
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct Args {
     pub mode: Mode,
@@ -236,7 +227,10 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
         return Ok(Command::Help);
     }
 
-    let sweep = values.get("sweep").map(|s| SweepMode::parse(s)).transpose()?;
+    let sweep = values
+        .get("sweep")
+        .map(|s| SweepMode::parse(s))
+        .transpose()?;
     let live = switches.contains(&"live");
     let tag_sweep = switches.contains(&"tag-sweep");
     let mode = match (sweep, live, tag_sweep) {
@@ -284,6 +278,37 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
         None | Some("uncapped") => None,
         Some(rate) => Some(positive(rate, "target-rate")?),
     };
+    // A flag that a sweep would ignore is a mistake, and must not quietly measure the default.
+    if values.contains_key("target-rate") && mode != Mode::Sweep(SweepMode::Custom) {
+        return Err(
+            "--target-rate is for --sweep custom; the other sweeps have their own targets"
+                .to_string(),
+        );
+    }
+    if values.contains_key("producers") && mode == Mode::Sweep(SweepMode::Steady) {
+        return Err(
+            "--sweep steady sets the producers of each row; use --sweep custom for another number"
+                .to_string(),
+        );
+    }
+    if let Mode::Sweep(sweep) = mode {
+        if sweep != SweepMode::Custom {
+            for flag in [
+                "transport",
+                "compression",
+                "pool-size",
+                "window",
+                "chunk-bytes",
+            ] {
+                if values.contains_key(flag) {
+                    return Err(format!(
+                        "--{flag} is set by each step of --sweep {}; use --sweep custom to choose it",
+                        sweep.name()
+                    ));
+                }
+            }
+        }
+    }
 
     let number = |name: &'static str, default: u64| -> Result<u64, String> {
         values
@@ -411,6 +436,7 @@ SAFETY AND OUTPUT
     --csv <path>                 append one row per run
     --label <text>               written to every CSV row, for example the branch name
     --log <directive>            enable the crate's logging, for example `info`
+    --help                       print this
 
 ENVIRONMENT (--live and --sweep)
     NOMINAL_TOKEN, NOMINAL_DATASET_RID, NOMINAL_API_URL. All three are required: this harness
@@ -571,6 +597,26 @@ mod tests {
             (&["--buffer-mode", "big"][..], "unknown --buffer-mode"),
             (&["--live", "--sweep", "rate"][..], "choose one of"),
             (&["--live", "--tag-sweep"][..], "choose one of"),
+            (
+                &["--sweep", "pool", "--target-rate", "5"][..],
+                "is for --sweep custom",
+            ),
+            (
+                &["--live", "--target-rate", "5"][..],
+                "is for --sweep custom",
+            ),
+            (
+                &["--sweep", "steady", "--producers", "2"][..],
+                "sets the producers of each row",
+            ),
+            (
+                &["--sweep", "zstd", "--pool-size", "8"][..],
+                "is set by each step of --sweep zstd",
+            ),
+            (
+                &["--sweep", "steady", "--compression", "gzip"][..],
+                "is set by each step of --sweep steady",
+            ),
             (&["live"][..], "unexpected argument"),
         ] {
             let error = run(args).unwrap_err();
@@ -582,7 +628,10 @@ mod tests {
     fn help_names_every_flag() {
         let help = help();
         for flag in VALUE_FLAGS.iter().chain(SWITCHES) {
-            assert!(help.contains(&format!("--{flag}")), "--{flag} is not in --help");
+            assert!(
+                help.contains(&format!("--{flag}")),
+                "--{flag} is not in --help"
+            );
         }
         for profile in crate::ALL_PROFILES {
             assert!(help.contains(profile.name()));

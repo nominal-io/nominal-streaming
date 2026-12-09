@@ -5,12 +5,22 @@
 //! into flushes of the write buffer the way the stream groups them, and each flush goes through
 //! the chunk builder the stream pool runs (`write_stream::bench_support`). The reference built
 //! one `WriteChunk` by hand instead, with a schema id per entry.
+//!
+//! Two more sizes are printed beside those, to say where a difference comes from:
+//!
+//! - `ref v2`: the reference's own hand-built chunk (`to_v2_chunk`, copied with the workloads)
+//!   for the same entries. These are the reference harness's v2 numbers, reproduced here.
+//! - `v2*`: this branch's chunks, decoded and encoded again with prost's generated types, which
+//!   is how the reference encodes: every double and integer behind its own key instead of
+//!   packed. From `ref v2` to `v2*` is what the chunking changes, and from `v2*` to `v2` what
+//!   the packing changes.
 
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::mem;
 use std::time::Instant;
 
+use nominal_api::tonic::nominal::channel_writer::v2::WriteChunk;
 use nominal_streaming::prelude::*;
 use nominal_streaming::write_stream::bench_support::OfflineChunk;
 use nominal_streaming::write_stream::bench_support::OfflineChunkBuilder;
@@ -26,6 +36,7 @@ use crate::csv::Sink;
 use crate::generate_entries;
 use crate::selected_profiles;
 use crate::to_v1_request;
+use crate::to_v2_chunk;
 use crate::Profile;
 use crate::ZSTD_LEVEL;
 
@@ -85,14 +96,12 @@ fn append(existing: &mut PointsType, new: PointsType) {
         (PointsType::StructPoints(a), PointsType::StructPoints(b)) => a.points.extend(b.points),
         (PointsType::ArrayPoints(a), PointsType::ArrayPoints(b)) => {
             match (&mut a.array_type, b.array_type) {
-                (
-                    Some(ArrayType::DoubleArrayPoints(a)),
-                    Some(ArrayType::DoubleArrayPoints(b)),
-                ) => a.points.extend(b.points),
-                (
-                    Some(ArrayType::StringArrayPoints(a)),
-                    Some(ArrayType::StringArrayPoints(b)),
-                ) => a.points.extend(b.points),
+                (Some(ArrayType::DoubleArrayPoints(a)), Some(ArrayType::DoubleArrayPoints(b))) => {
+                    a.points.extend(b.points)
+                }
+                (Some(ArrayType::StringArrayPoints(a)), Some(ArrayType::StringArrayPoints(b))) => {
+                    a.points.extend(b.points)
+                }
                 _ => {}
             }
         }
@@ -195,8 +204,24 @@ pub struct Built {
 }
 
 impl Built {
+    /// The points in the chunks: the points given, less the ones the builder refused.
     pub fn points(&self) -> usize {
         self.chunks.iter().map(|chunk| chunk.points).sum()
+    }
+
+    /// Every chunk as prost's generated types encode it, which is how the reference harness
+    /// encodes the chunk it builds by hand: the same fields and values, but every double and
+    /// integer behind its own key, where this branch's builder packs a column's values behind
+    /// one key and a length.
+    pub fn unpacked(&self) -> Vec<Vec<u8>> {
+        self.chunks
+            .iter()
+            .map(|chunk| {
+                WriteChunk::decode(chunk.encoded.as_ref())
+                    .expect("the builder's chunk is a valid WriteChunk")
+                    .encode_to_vec()
+            })
+            .collect()
     }
 
     /// The encoded `WriteChunk`s. This is what the reference measured, and what the
@@ -277,6 +302,15 @@ pub struct Measured {
     pub v2_zstd1: usize,
     pub v2_zstd3: usize,
     pub v2_ms: f64,
+    /// The chunks re-encoded as the reference encodes ([`Built::unpacked`]), and their zstd
+    /// sizes.
+    pub v2_unpacked_raw: usize,
+    pub v2_unpacked_zstd1: usize,
+    pub v2_unpacked_zstd3: usize,
+    /// The chunk the reference harness builds by hand for the same entries, and its zstd sizes.
+    pub ref_v2_raw: usize,
+    pub ref_v2_zstd1: usize,
+    pub ref_v2_zstd3: usize,
 }
 
 pub fn measure(
@@ -302,6 +336,8 @@ pub fn measure(
     let v2 = build(owned, opts)?;
     let v2_zstd1 = v2.zstd_bytes(ZSTD_LEVEL);
     let v2_ms = v2_start.elapsed().as_secs_f64() * 1000.0;
+    let unpacked = v2.unpacked();
+    let ref_v2 = to_v2_chunk(&entries).encode_to_vec();
 
     Ok(Measured {
         profile,
@@ -316,6 +352,12 @@ pub fn measure(
         v2_zstd3: v2.zstd_bytes(ZSTD_LEVEL_3),
         v2,
         v2_ms,
+        v2_unpacked_raw: unpacked.iter().map(Vec::len).sum(),
+        v2_unpacked_zstd1: unpacked.iter().map(|c| zstd_len(c, ZSTD_LEVEL)).sum(),
+        v2_unpacked_zstd3: unpacked.iter().map(|c| zstd_len(c, ZSTD_LEVEL_3)).sum(),
+        ref_v2_raw: ref_v2.len(),
+        ref_v2_zstd1: zstd_len(&ref_v2, ZSTD_LEVEL),
+        ref_v2_zstd3: zstd_len(&ref_v2, ZSTD_LEVEL_3),
     })
 }
 
@@ -327,10 +369,11 @@ impl Measured {
             .set(
                 "key",
                 format!(
-                    "offline/{}/points={}/seed={}",
+                    "offline/{}/points={}/seed={}/k={}",
                     self.profile.name(),
                     args.points,
-                    args.seed
+                    args.seed,
+                    opts.pool_size
                 ),
             )
             .set("status", "ok")
@@ -349,6 +392,12 @@ impl Measured {
             .set("v2_request_bytes", self.v2.request_bytes)
             .set("v2_zstd1_bytes", self.v2_zstd1)
             .set("v2_zstd3_bytes", self.v2_zstd3)
+            .set("v2_unpacked_raw_bytes", self.v2_unpacked_raw)
+            .set("v2_unpacked_zstd1_bytes", self.v2_unpacked_zstd1)
+            .set("v2_unpacked_zstd3_bytes", self.v2_unpacked_zstd3)
+            .set("ref_v2_raw_bytes", self.ref_v2_raw)
+            .set("ref_v2_zstd1_bytes", self.ref_v2_zstd1)
+            .set("ref_v2_zstd3_bytes", self.ref_v2_zstd3)
             .set("v2_chunks", self.v2.chunks.len())
             .set("v2_flushes", self.v2.flushes)
             .set("v2_refused_points", self.v2.refused_points)
@@ -371,6 +420,28 @@ impl Measured {
 
 fn per_point(bytes: usize, points: usize) -> f64 {
     bytes as f64 / points.max(1) as f64
+}
+
+/// Says what the builder refused, as the client would refuse it before sending: the total, and
+/// the first few reasons.
+pub fn print_refusals(built: &Built) {
+    const SHOWN: usize = 3;
+    if built.refusals.is_empty() {
+        return;
+    }
+    println!(
+        "  !! the builder refused {} points in {} entries before sending; the v2 sizes are of the \
+         {} points it took",
+        built.refused_points,
+        built.refusals.len(),
+        built.points(),
+    );
+    for refusal in built.refusals.iter().take(SHOWN) {
+        println!("  !!   {refusal}");
+    }
+    if built.refusals.len() > SHOWN {
+        println!("  !!   and {} more", built.refusals.len() - SHOWN);
+    }
 }
 
 pub fn run(args: &Args, csv: &Sink) -> Result<(), String> {
@@ -426,17 +497,17 @@ pub fn run(args: &Args, csv: &Sink) -> Result<(), String> {
             m.v2.flushes,
             m.checksum,
         );
-        for refusal in &m.v2.refusals {
-            println!("  !! the builder refused {refusal}");
-        }
+        print_refusals(&m.v2);
         csv.write(&m.row(args, &opts))?;
         measured.push(m);
     }
 
     println!();
-    println!("bytes per point (the layout of the reference's readout)");
     println!(
-        "{:<22} {:>8} {:>12} {:>12} {:>15} {:>15} {:>14} {:>6}",
+        "bytes per point (the layout of the reference's readout, then ref v2, v2* and chunks)"
+    );
+    println!(
+        "{:<22} {:>8} {:>12} {:>12} {:>15} {:>15} {:>14}  {:>10} {:>13} {:>10} {:>13} {:>6}",
         "profile",
         "points",
         "v1 raw B/pt",
@@ -444,22 +515,41 @@ pub fn run(args: &Args, csv: &Sink) -> Result<(), String> {
         "v1 zstd-1 B/pt",
         "v2 zstd-1 B/pt",
         "v2 zstd ratio",
+        "ref v2 raw",
+        "ref v2 zstd-1",
+        "v2* raw",
+        "v2* zstd-1",
         "chunks"
     );
     for m in &measured {
         println!(
-            "{:<22} {:>8} {:>12.2} {:>12.2} {:>15.2} {:>15.2} {:>13.2}x {:>6}",
+            "{:<22} {:>8} {:>12.2} {:>12.2} {:>15.2} {:>15.2} {:>13.2}x  {:>10.2} {:>13.2} {:>10.2} {:>13.2} {:>6}",
             m.profile.name(),
             m.points,
             per_point(m.v1_raw, m.points),
-            per_point(m.v2_raw, m.points),
+            // Per point in the chunks, which is fewer than generated if the builder refused any.
+            per_point(m.v2_raw, m.v2.points()),
             per_point(m.v1_zstd1, m.points),
-            per_point(m.v2_zstd1, m.points),
+            per_point(m.v2_zstd1, m.v2.points()),
             m.v2_raw as f64 / m.v2_zstd1.max(1) as f64,
+            per_point(m.ref_v2_raw, m.points),
+            per_point(m.ref_v2_zstd1, m.points),
+            per_point(m.v2_unpacked_raw, m.v2.points()),
+            per_point(m.v2_unpacked_zstd1, m.v2.points()),
             m.v2.chunks.len(),
         );
     }
     println!();
+    println!(
+        "ref v2: the chunk the reference harness builds by hand for the same entries \
+         (to_v2_chunk): one chunk, a schema id per entry, in the order generated. These are the \
+         reference's v2 numbers."
+    );
+    println!(
+        "v2*: this branch's chunks re-encoded with prost's generated types, as the reference \
+         encodes: every double and integer behind its own key instead of packed. From ref v2 to \
+         v2* is what the chunking changes; from v2* to v2 is what the packing changes."
+    );
     println!(
         "v2_raw_B is the encoded WriteChunks. The WriteStreamRequest around each adds its field \
          header and sequence number: {} bytes over these {} chunks.",
@@ -557,6 +647,48 @@ mod tests {
     }
 
     #[test]
+    fn the_reference_chunk_is_byte_for_byte_the_reference() {
+        // `to_v2_chunk` is the reference's, and the generated types are the same on both
+        // branches, so the `ref v2` columns are the reference harness's own numbers.
+        for &profile in ALL_PROFILES {
+            let (_, _, v2_raw) = reference(profile);
+            let m = measure(profile, 50_000, 42, &OPTS).unwrap();
+            assert_eq!(m.ref_v2_raw, v2_raw, "{}", profile.name());
+        }
+        // Compressed sizes too, where the chunk has no map in it to order at random. From the
+        // reference's own output: `v2_zstd_B`.
+        for (name, v2_zstd1) in [
+            ("best-case", 12_355),
+            ("random-doubles", 440_719),
+            ("noisy-signals", 388_628),
+            ("irregular-timestamps", 564_553),
+            ("random-structs", 140_215),
+            ("type-flapping", 123_444),
+            ("max-chunks", 82_866),
+        ] {
+            let m = measure(Profile::parse(name).unwrap(), 50_000, 42, &OPTS).unwrap();
+            assert_eq!(m.ref_v2_zstd1, v2_zstd1, "{name}");
+        }
+    }
+
+    #[test]
+    fn unpacked_again_a_single_column_is_the_reference_chunk() {
+        // One channel in one chunk: decoded and encoded again without packing, this branch's
+        // chunk is the reference's but for the schema id, which is one byte in both.
+        for name in [
+            "noisy-signals",
+            "random-doubles",
+            "irregular-timestamps",
+            "max-chunks",
+        ] {
+            let profile = Profile::parse(name).unwrap();
+            let m = measure(profile, 50_000, 42, &OPTS).unwrap();
+            assert_eq!(m.v2_unpacked_raw, m.ref_v2_raw, "{name}");
+            assert_eq!(m.v2_unpacked_zstd1, m.ref_v2_zstd1, "{name}");
+        }
+    }
+
+    #[test]
     fn every_generated_point_is_in_exactly_one_chunk() {
         for &profile in ALL_PROFILES {
             let m = measure(profile, 50_000, 42, &OPTS).unwrap();
@@ -582,7 +714,12 @@ mod tests {
         // One channel of 50,000 doubles is one column in one chunk on either branch. The
         // reference writes a key in front of each of the 50,000 values. This branch writes one
         // key and a three-byte length in front of all of them.
-        for name in ["noisy-signals", "random-doubles", "irregular-timestamps", "max-chunks"] {
+        for name in [
+            "noisy-signals",
+            "random-doubles",
+            "irregular-timestamps",
+            "max-chunks",
+        ] {
             let profile = Profile::parse(name).unwrap();
             let (_, _, reference_v2_raw) = reference(profile);
             let m = measure(profile, 50_000, 42, &OPTS).unwrap();
@@ -691,12 +828,11 @@ mod tests {
 
     #[test]
     fn rows_carry_the_configuration_and_the_sizes() {
-        let args = match crate::args::parse(
-            ["--label", "ours", "--points", "1000"].map(String::from),
-        ) {
-            Ok(crate::args::Command::Run(args)) => *args,
-            other => panic!("{other:?}"),
-        };
+        let args =
+            match crate::args::parse(["--label", "ours", "--points", "1000"].map(String::from)) {
+                Ok(crate::args::Command::Run(args)) => *args,
+                other => panic!("{other:?}"),
+            };
         let opts = BuilderOpts::from_args(&args);
         let m = measure(Profile::NoisySignals, args.points, args.seed, &opts).unwrap();
         let row = m.row(&args, &opts);
@@ -704,7 +840,7 @@ mod tests {
         assert_eq!(row.get("mode"), Some("offline"));
         assert_eq!(
             row.get("key"),
-            Some("offline/noisy-signals/points=1000/seed=42")
+            Some("offline/noisy-signals/points=1000/seed=42/k=4")
         );
         assert_eq!(row.get("points"), Some("1000"));
         assert_eq!(row.get("checksum"), Some("86a29934666a7fb9"));
@@ -713,9 +849,6 @@ mod tests {
         assert_eq!(row.get("v1_raw_bytes"), Some("24752"));
         assert_eq!(row.get("v2_chunks"), Some("1"));
         assert_eq!(row.get("declare_schemas"), Some("1"));
-        assert_eq!(
-            row.get("v2_raw_bytes"),
-            Some(m.v2_raw.to_string().as_str())
-        );
+        assert_eq!(row.get("v2_raw_bytes"), Some(m.v2_raw.to_string().as_str()));
     }
 }

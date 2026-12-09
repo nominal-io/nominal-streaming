@@ -22,19 +22,31 @@
 //! - **Realistic tags.** Ten tag names a telemetry channel might carry. Two values are the same
 //!   for every series, and the rest come from vocabularies of 3 to 20 values: some follow the
 //!   series number and some are drawn from the seeded generator.
-//! - **Unique tags.** The same ten names. Every value is different for every series: seeded
-//!   hexadecimal text.
+//! - **Unique tags.** The same ten names. Every value is different for every series: a short
+//!   prefix and 18 seeded hexadecimal characters, 90 bytes of entropy a series. That is the
+//!   difference between the readout's unique and realistic rows (123.6 against 33.6 compressed
+//!   bytes per series at one point each; 24.3 against 6.8 KiB of `DeclareSchemas`).
 //! - **Noisy.** The reference's own noisy batch generator (the one its `--sweep` uses): a random
 //!   walk per series around `1000 + series`, with 36 random mantissa bits.
 //! - **Steady.** A constant per series, `100 + series`, as in the `best-case` profile.
 //! - **Steady state.** The chunk of any flush after the schemas are declared. A chunk does not
 //!   depend on what was declared before, so it is the chunk of the first flush.
 //! - **`DeclareSchemas`.** What a new pool sends for the 200 series before its first chunks:
-//!   one message per stream that has series, of at most 100 schemas, each compressed on its own.
+//!   each stream declares its own series in messages of at most 100 schemas, and each message is
+//!   compressed on its own.
+//!
+//! How far the assumptions hold can be read from the table itself. Its `ref v2` columns are the
+//! chunk the reference builds by hand (`to_v2_chunk`, copied with the workloads) for the same
+//! flush, and at zstd-3 that chunk comes to the readout's v2 sizes: 8.06, 7.58 and 5.28 bytes
+//! per point noisy against the readout's 8.04, 7.56 and 5.30, and 2.98, 0.59 and 0.04 steady
+//! against the same three. So the timestamps, the values and the shape of a flush are the
+//! readout's, and a test pins that. The tags are not in a chunk. Their vocabulary is the one
+//! part that is made up, and it shows in the compressed v1 sizes at 1 and 10 points per series
+//! and in `DeclareSchemas`, which land within a few percent of the readout and not on it.
 //!
 //! The v2 side goes through this branch's chunk builder with `--pool-size` streams, so with more
 //! than one stream the 200 series are spread over as many chunks. Use `--pool-size 1` for the
-//! single chunk the reference most likely measured.
+//! single chunk the reference measured.
 //!
 //! The order of the tags in a v1 request and in a `Schema`, and of the channels in a chunk, is
 //! that of a `HashMap`, and changes from run to run. Compressed sizes move by a percent or so
@@ -49,12 +61,14 @@ use crate::checksum::entries_checksum;
 use crate::csv::Row;
 use crate::csv::Sink;
 use crate::offline::build;
+use crate::offline::print_refusals;
 use crate::offline::zstd_len;
 use crate::offline::BuilderOpts;
 use crate::offline::Built;
 use crate::offline::ZSTD_LEVEL_3;
 use crate::sweep_templates;
 use crate::to_v1_request;
+use crate::to_v2_chunk;
 use crate::SeededRng;
 use crate::BASE_EPOCH_SECS;
 use crate::ZSTD_LEVEL;
@@ -77,9 +91,17 @@ const TAG_NAMES: [&str; TAGS] = [
     "firmware",
 ];
 
-/// The width of each unique value. With the tag names and a 41-byte channel name they make the
-/// 374 bytes the readout's raw sizes imply.
-const UNIQUE_VALUE_BYTES: [usize; TAGS] = [24, 24, 24, 24, 24, 24, 24, 24, 23, 23];
+/// What each unique value starts with. With the 18 hexadecimal characters that follow, the tag
+/// names and a 41-byte channel name, a series comes to the 374 bytes the readout's raw sizes
+/// imply.
+const UNIQUE_VALUE_PREFIXES: [&str; TAGS] = [
+    "vehic-", "launc-", "envir-", "subsy-", "compo-", "senso-", "units-", "campa-", "oper-",
+    "firm-",
+];
+/// Random hexadecimal characters in each unique value: 9 bytes of entropy a value, 90 a series,
+/// which is what separates the readout's unique rows from its realistic ones (123.6 against
+/// 33.6 compressed bytes per series, and 24.3 against 6.8 KiB of `DeclareSchemas`).
+const UNIQUE_VALUE_HEX_CHARS: usize = 18;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TagStyle {
@@ -159,7 +181,8 @@ pub fn descriptors(style: TagStyle, seed: u64) -> Vec<ChannelDescriptor> {
         .map(|series| {
             let values = match style {
                 TagStyle::Realistic => realistic_values(series, &mut rng),
-                TagStyle::Unique => UNIQUE_VALUE_BYTES.map(|len| hex(&mut rng, len)),
+                TagStyle::Unique => UNIQUE_VALUE_PREFIXES
+                    .map(|prefix| format!("{prefix}{}", hex(&mut rng, UNIQUE_VALUE_HEX_CHARS))),
             };
             ChannelDescriptor::with_tags(channel_name(series), TAG_NAMES.into_iter().zip(values))
         })
@@ -212,6 +235,14 @@ pub struct Measured {
     pub v2_raw: usize,
     pub v2_zstd1: usize,
     pub v2_zstd3: usize,
+    /// The chunks re-encoded as the reference encodes (`Built::unpacked`), and their zstd-3
+    /// size.
+    pub v2_unpacked_raw: usize,
+    pub v2_unpacked_zstd3: usize,
+    /// The chunk the reference harness would build by hand for the same flush (`to_v2_chunk`):
+    /// one chunk, the series in order, schema ids 1 to 200.
+    pub ref_v2_raw: usize,
+    pub ref_v2_zstd3: usize,
 }
 
 pub fn measure(
@@ -224,7 +255,9 @@ pub fn measure(
     let entries = flush_entries(&descriptors(style, seed), signal, points_per_series, seed);
     let v1_raw = to_v1_request(&entries).encode_to_vec();
     let checksum = entries_checksum(&entries);
+    let ref_v2 = to_v2_chunk(&entries).encode_to_vec();
     let v2 = build(entries, opts)?;
+    let unpacked = v2.unpacked();
     Ok(Measured {
         signal,
         style,
@@ -237,6 +270,10 @@ pub fn measure(
         v2_raw: v2.raw_bytes(),
         v2_zstd1: v2.zstd_bytes(ZSTD_LEVEL),
         v2_zstd3: v2.zstd_bytes(ZSTD_LEVEL_3),
+        v2_unpacked_raw: unpacked.iter().map(Vec::len).sum(),
+        v2_unpacked_zstd3: unpacked.iter().map(|c| zstd_len(c, ZSTD_LEVEL_3)).sum(),
+        ref_v2_raw: ref_v2.len(),
+        ref_v2_zstd3: zstd_len(&ref_v2, ZSTD_LEVEL_3),
         v2,
     })
 }
@@ -265,11 +302,12 @@ impl Measured {
             .set(
                 "key",
                 format!(
-                    "tag-sweep/{}/{}/points-per-series={}/seed={}",
+                    "tag-sweep/{}/{}/points-per-series={}/seed={}/k={}",
                     self.signal.name(),
                     self.style.name(),
                     self.points_per_series,
-                    args.seed
+                    args.seed,
+                    opts.pool_size
                 ),
             )
             .set("status", "ok")
@@ -289,6 +327,10 @@ impl Measured {
             .set("v2_request_bytes", self.v2.request_bytes)
             .set("v2_zstd1_bytes", self.v2_zstd1)
             .set("v2_zstd3_bytes", self.v2_zstd3)
+            .set("v2_unpacked_raw_bytes", self.v2_unpacked_raw)
+            .set("v2_unpacked_zstd3_bytes", self.v2_unpacked_zstd3)
+            .set("ref_v2_raw_bytes", self.ref_v2_raw)
+            .set("ref_v2_zstd3_bytes", self.ref_v2_zstd3)
             .set("v2_chunks", self.v2.chunks.len())
             .set("v2_flushes", self.v2.flushes)
             .set("v2_refused_points", self.v2.refused_points)
@@ -317,7 +359,8 @@ pub fn run(args: &Args, csv: &Sink) -> Result<(), String> {
     );
     println!(
         "NOT in the reference harness at 37abb40: rebuilt from its readout, see the assumptions \
-         at the top of examples/v2_bench/tag_sweep.rs. Rows may not be exactly comparable."
+         at the top of examples/v2_bench/tag_sweep.rs. The tag values are made up, so the \
+         compressed v1 and DeclareSchemas sizes may not be exactly comparable."
     );
     println!("v1: one WriteRequestNominal per flush");
     println!(
@@ -326,7 +369,7 @@ pub fn run(args: &Args, csv: &Sink) -> Result<(), String> {
     );
     println!();
     println!(
-        "{:<30} {:>5} {:>12} {:>15} {:>15} {:>12} {:>15} {:>7} {:>6}",
+        "{:<30} {:>5} {:>12} {:>15} {:>15} {:>12} {:>15} {:>7} {:>6}  {:>10} {:>13} {:>8} {:>11}",
         "workload",
         "pts",
         "v1 raw B/pt",
@@ -335,7 +378,11 @@ pub fn run(args: &Args, csv: &Sink) -> Result<(), String> {
         "v2 raw B/pt",
         "v2 zstd-3 B/pt",
         "saving",
-        "chunks"
+        "chunks",
+        "ref v2 raw",
+        "ref v2 zstd-3",
+        "v2* raw",
+        "v2* zstd-3"
     );
     let mut declarations = Vec::new();
     for signal in [Signal::Noisy, Signal::Steady] {
@@ -343,7 +390,7 @@ pub fn run(args: &Args, csv: &Sink) -> Result<(), String> {
             for points_per_series in POINTS_PER_FLUSH {
                 let m = measure(signal, style, points_per_series, args.seed, &opts)?;
                 println!(
-                    "{:<30} {:>5} {:>12.1} {:>15.2} {:>15.2} {:>12.2} {:>15.2} {:>6.2}x {:>6}",
+                    "{:<30} {:>5} {:>12.1} {:>15.2} {:>15.2} {:>12.2} {:>15.2} {:>6.2}x {:>6}  {:>10.2} {:>13.2} {:>8.2} {:>11.2}",
                     m.workload(),
                     m.points_per_series,
                     m.per_point(m.v1_raw),
@@ -353,10 +400,12 @@ pub fn run(args: &Args, csv: &Sink) -> Result<(), String> {
                     m.per_point(m.v2_zstd3),
                     m.saving(),
                     m.v2.chunks.len(),
+                    m.per_point(m.ref_v2_raw),
+                    m.per_point(m.ref_v2_zstd3),
+                    m.per_point(m.v2_unpacked_raw),
+                    m.per_point(m.v2_unpacked_zstd3),
                 );
-                for refusal in &m.v2.refusals {
-                    println!("  !! the builder refused {refusal}");
-                }
+                print_refusals(&m.v2);
                 csv.write(&m.row(args, &opts))?;
                 if signal == Signal::Noisy && points_per_series == POINTS_PER_FLUSH[0] {
                     declarations.push((style, m.v2));
@@ -385,6 +434,14 @@ pub fn run(args: &Args, csv: &Sink) -> Result<(), String> {
         );
     }
     println!();
+    println!(
+        "ref v2: the chunk the reference harness would build by hand for the same flush \
+         (to_v2_chunk): one chunk, the series in order, schema ids 1 to {SERIES}."
+    );
+    println!(
+        "v2*: this branch's chunks re-encoded with prost's generated types, as the reference \
+         encodes: every double behind its own key instead of packed."
+    );
     println!(
         "saving = v1 zstd-3 / v2 zstd-3. The tag order in a v1 request and in a Schema, and the \
          channel order in a chunk, change from run to run, and the compressed sizes with them."
@@ -428,7 +485,14 @@ mod tests {
         let values = |style| -> Vec<String> {
             descriptors(style, 42)
                 .iter()
-                .flat_map(|d| d.tags.as_ref().unwrap().values().cloned().collect::<Vec<_>>())
+                .flat_map(|d| {
+                    d.tags
+                        .as_ref()
+                        .unwrap()
+                        .values()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
                 .collect()
         };
         let unique = values(TagStyle::Unique);
@@ -455,6 +519,28 @@ mod tests {
                         m.workload()
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn the_reference_chunk_has_the_readouts_v2_sizes() {
+        // The readout's "v2 zstd-3 B/pt" came from the reference's hand-built chunk. Built the
+        // same way from this harness's flushes, it has the readout's sizes, which is the
+        // evidence that the flushes are the readout's: its timestamps, its noisy and steady
+        // values, its 200 series. The tags are not in a chunk, so they play no part here.
+        for (signal, expected) in [
+            (Signal::Noisy, [8.04, 7.56, 5.30]),
+            (Signal::Steady, [2.98, 0.59, 0.04]),
+        ] {
+            for (points, expected) in POINTS_PER_FLUSH.into_iter().zip(expected) {
+                let m = measure(signal, TagStyle::Realistic, points, 42, &ONE_STREAM).unwrap();
+                let per_point = m.per_point(m.ref_v2_zstd3);
+                assert!(
+                    (per_point - expected).abs() < 0.03,
+                    "{} at {points}: {per_point:.3} B/pt, the readout has {expected}",
+                    m.workload()
+                );
             }
         }
     }
@@ -529,7 +615,10 @@ mod tests {
         };
         let m = measure(Signal::Steady, TagStyle::Realistic, 1, 42, &opts).unwrap();
         assert_eq!(m.v2.chunks.len(), 4);
-        assert_eq!(m.v2.chunks.iter().map(|c| c.channels).sum::<usize>(), SERIES);
+        assert_eq!(
+            m.v2.chunks.iter().map(|c| c.channels).sum::<usize>(),
+            SERIES
+        );
         assert_eq!(m.v2.declarations.len(), 4);
         let row = m.row(
             &match crate::args::parse(["--tag-sweep".to_string()]) {
@@ -541,7 +630,7 @@ mod tests {
         assert_eq!(row.get("mode"), Some("tag-sweep"));
         assert_eq!(
             row.get("key"),
-            Some("tag-sweep/steady/realistic/points-per-series=1/seed=42")
+            Some("tag-sweep/steady/realistic/points-per-series=1/seed=42/k=4")
         );
         assert_eq!(row.get("workload"), Some("steady f64 + 10 realistic tags"));
         assert_eq!(row.get("v2_chunks"), Some("4"));

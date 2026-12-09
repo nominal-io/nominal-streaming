@@ -7,26 +7,33 @@
 //!
 //! The five experiments, with the configurations of the reference's readout:
 //!
-//! 1. Offline wire size (no server):
+//! 1. Offline wire size (no server). With `--pool-size 1` every flush is one chunk, as the
+//!    reference's hand-built chunk is; the default of 4 is what the live suite runs:
 //!    `cargo run --release -p nominal-streaming --example v2_bench -- --profile all --points 50000 --seed 42`
+//!    `cargo run --release -p nominal-streaming --example v2_bench -- --profile all --points 50000 --seed 42 --pool-size 1`
 //! 2. Offline sweep of 200 series with 10 tags each (no server; not in the reference harness,
 //!    rebuilt from its readout, see `v2_bench/tag_sweep.rs`):
 //!    `cargo run --release -p nominal-streaming --example v2_bench -- --tag-sweep --pool-size 1`
 //! 3. Live functional suite, a dev build, one run per profile and per codec:
 //!    `cargo run -p nominal-streaming --example v2_bench -- --live --transport v2-grpc --compression none --profile all --points 50000 --seed 42 --pool-size 4 --window 4 --chunk-bytes 4194304`
 //!    and the same with `--compression gzip`, `--compression zstd`, and `--transport v1-http`.
-//! 4. Live pool sweep, a dev build, 5 s of producing and the drain counted in the rate:
+//! 4. Live pool sweep, a dev build, 5 s of producing and the drain counted in the rate. `pool`
+//!    and `zstd` are the reference's own step lists; a cell of the readout's table that neither
+//!    has is one `custom` step:
 //!    `cargo run -p nominal-streaming --example v2_bench -- --sweep pool --channels 64`
 //!    `cargo run -p nominal-streaming --example v2_bench -- --sweep zstd --channels 64`
+//!    `cargo run -p nominal-streaming --example v2_bench -- --sweep custom --channels 64 --pool-size 16 --window 4 --chunk-bytes 4194304 --compression gzip`
 //! 5. Live steady state, a release build, 2 s of warm-up and then a 5 s window that excludes the
 //!    drain (not in the reference harness, rebuilt from its readout):
 //!    `cargo run --release -p nominal-streaming --example v2_bench -- --sweep steady --channels 64`
 //!
 //! The live modes read `NOMINAL_TOKEN`, `NOMINAL_DATASET_RID` and `NOMINAL_API_URL`, and refuse
 //! to run unless all three are set: unlike the reference, this harness never falls back to the
-//! production API. `v2_bench/run_all.sh` runs the five in order.
+//! production API. `v2_bench/run_all.sh <output-dir>` runs the five in order, with a CSV per
+//! experiment and a log per run, and stops at the first run that fails.
 //!
-//! Add `--csv <path> --label <branch>` to any of them for one CSV row per run.
+//! Add `--csv <path> --label <branch>` to any of them for one CSV row per run. Every mode writes
+//! the same columns, so rows of all of them can go in one file.
 
 #[path = "v2_bench/args.rs"]
 mod args;
@@ -48,6 +55,23 @@ use std::process::ExitCode;
 use nominal_api::tonic::io::nominal::scout::api::proto::Channel;
 use nominal_api::tonic::io::nominal::scout::api::proto::Points;
 use nominal_api::tonic::io::nominal::scout::api::proto::Series;
+use nominal_api::tonic::nominal::channel_writer::v2::channel_data;
+use nominal_api::tonic::nominal::channel_writer::v2::values;
+use nominal_api::tonic::nominal::channel_writer::v2::ChannelData;
+use nominal_api::tonic::nominal::channel_writer::v2::DoubleArray;
+use nominal_api::tonic::nominal::channel_writer::v2::DoubleArrays;
+use nominal_api::tonic::nominal::channel_writer::v2::Doubles;
+use nominal_api::tonic::nominal::channel_writer::v2::Ints;
+use nominal_api::tonic::nominal::channel_writer::v2::PointData;
+use nominal_api::tonic::nominal::channel_writer::v2::StringArray;
+use nominal_api::tonic::nominal::channel_writer::v2::StringArrays;
+use nominal_api::tonic::nominal::channel_writer::v2::Strings;
+use nominal_api::tonic::nominal::channel_writer::v2::Structs;
+use nominal_api::tonic::nominal::channel_writer::v2::Values;
+use nominal_api::tonic::nominal::channel_writer::v2::WriteChunk;
+use nominal_api::tonic::nominal::domains::v1::axis_values;
+use nominal_api::tonic::nominal::domains::v1::AxisValues;
+use nominal_api::tonic::nominal::domains::v1::TimeAxisValues;
 use nominal_streaming::prelude::*;
 use nominal_streaming::types::IntoPoints;
 
@@ -55,7 +79,7 @@ use crate::args::Command;
 use crate::args::Mode;
 
 // `ZSTD_LEVEL`, `BASE_EPOCH_SECS`, `SeededRng`, `Profile`, `ALL_PROFILES`, `generate_entries`,
-// `to_v1_request` and `count_points`, exactly as the reference has them.
+// `to_v1_request`, `to_v2_chunk` and `count_points`, exactly as the reference has them.
 include!("v2_bench/reference_workload.rs");
 
 /// The exit status when the arguments or the environment are wrong.
@@ -123,6 +147,11 @@ fn main() -> ExitCode {
         }
     };
     let csv = csv::Sink::new(args.csv.clone());
+    // Before anything runs: a step that was measured must not be lost to a file it can't go in.
+    if let Err(message) = csv.check() {
+        eprintln!("error: --csv {message}");
+        return ExitCode::from(EXIT_USAGE);
+    }
     let result = match args.mode {
         Mode::Offline => offline::run(&args, &csv).map(|()| ExitCode::SUCCESS),
         Mode::TagSweep => tag_sweep::run(&args, &csv).map(|()| ExitCode::SUCCESS),

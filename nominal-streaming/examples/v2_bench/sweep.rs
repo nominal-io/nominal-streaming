@@ -173,18 +173,22 @@ pub fn steps(args: &Args, mode: SweepMode) -> Vec<Step> {
             reference("rate", label, *target, 4, 4 * M, 4, Uncompressed)
         })
     };
-    let table = |group: &'static str,
-                 rows: &'static [(&'static str, usize, usize, usize, WriteStreamCompression)]| {
-        rows.iter()
-            .map(move |&(label, k, s, w, codec)| (group, label.to_string(), k, s, w, codec))
-    };
+    let table =
+        |group: &'static str,
+         rows: &'static [(&'static str, usize, usize, usize, WriteStreamCompression)]| {
+            rows.iter()
+                .map(move |&(label, k, s, w, codec)| (group, label.to_string(), k, s, w, codec))
+        };
     match mode {
         SweepMode::Rate => rate().collect(),
         SweepMode::Pool => table("pool", POOL_STEPS)
             .map(|(g, l, k, s, w, c)| reference(g, l, None, k, s, w, c))
             .collect(),
         SweepMode::Both => rate()
-            .chain(table("pool", POOL_STEPS).map(|(g, l, k, s, w, c)| reference(g, l, None, k, s, w, c)))
+            .chain(
+                table("pool", POOL_STEPS)
+                    .map(|(g, l, k, s, w, c)| reference(g, l, None, k, s, w, c)),
+            )
             .collect(),
         SweepMode::Zstd => table("zstd", ZSTD_STEPS)
             .map(|(g, l, k, s, w, c)| reference(g, l, None, k, s, w, c))
@@ -245,7 +249,7 @@ pub fn steps(args: &Args, mode: SweepMode) -> Vec<Step> {
 }
 
 fn size_label(bytes: usize) -> String {
-    if bytes % M == 0 {
+    if bytes.is_multiple_of(M) {
         format!("{}M", bytes / M)
     } else {
         format!("{bytes}B")
@@ -259,7 +263,9 @@ fn target_label(target: Option<u64>) -> String {
 
 /// The channels producer `producer` of `producers` pushes.
 pub fn channels_of(producer: usize, producers: usize, channels: usize) -> Vec<usize> {
-    (0..channels).filter(|c| c % producers == producer).collect()
+    (0..channels)
+        .filter(|c| c % producers == producer)
+        .collect()
 }
 
 /// The reference's producer loop, for one producer's share of the channels and of the target.
@@ -310,7 +316,7 @@ fn produce(
 fn print_header() {
     // The reference's columns, then this harness's own.
     println!(
-        "{:<26} {:>9} {:>10} {:>6} {:>7} {:>7} {:>10} {:>6} {:>4} {:>7} {:>7} {:>4}  {:>8} {:>11} {:>6} {:>6} {:>7} {:>7} {}",
+        "{:<26} {:>9} {:>10} {:>6} {:>7} {:>7} {:>10} {:>6} {:>4} {:>7} {:>7} {:>4}  {:>8} {:>11} {:>6} {:>6} {:>7} {:>7} status",
         "step",
         "target",
         "acked",
@@ -328,8 +334,7 @@ fn print_header() {
         "drop",
         "cli",
         "prod_s",
-        "drain_s",
-        "status"
+        "drain_s"
     );
 }
 
@@ -338,7 +343,13 @@ fn print_row(step: &Step, outcome: &Outcome, tracker: &Tracker) {
     // With a warm-up the rate, the bytes, the chunk size and the percentiles are the window's.
     let window = outcome.window_rates();
     let (mib_per_sec, pts_per_sec, avg_chunk, p50, p99) = match &window {
-        Some(w) => (w.mib_per_sec, w.pts_per_sec, w.avg_chunk_bytes, w.p50, w.p99),
+        Some(w) => (
+            w.mib_per_sec,
+            w.pts_per_sec,
+            w.avg_chunk_bytes,
+            w.p50,
+            w.p99,
+        ),
         None => (
             outcome.mib_per_sec(),
             outcome.pts_per_sec(),
@@ -396,7 +407,10 @@ fn run_step(
     let tracker = Arc::new(Tracker::default());
     let run_start = Instant::now();
     let deadline = run_start + args.max_run();
-    let stream = Arc::new(step.config.build(env, runtime, &tracker, args.log.as_deref())?);
+    let stream = Arc::new(
+        step.config
+            .build(env, runtime, &tracker, args.log.as_deref())?,
+    );
 
     let producers = step.producers.clamp(1, descriptors.len());
     let shared = Shared::new(producers);
@@ -611,7 +625,13 @@ mod tests {
         let targets: Vec<Option<u64>> = steady.iter().take(5).map(|s| s.target).collect();
         assert_eq!(
             targets,
-            [Some(6_000_000), Some(10_000_000), Some(15_000_000), Some(20_000_000), None]
+            [
+                Some(6_000_000),
+                Some(10_000_000),
+                Some(15_000_000),
+                Some(20_000_000),
+                None
+            ]
         );
         assert_eq!(steady[0].label, "P=4 K=16 S=4M W=2 zstd");
         assert_eq!(steady[12].label, "P=1 K=16 S=4M W=4 zstd");

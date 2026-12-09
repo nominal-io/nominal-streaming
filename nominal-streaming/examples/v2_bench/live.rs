@@ -18,8 +18,8 @@
 //!   far is answered before it pushes a channel with another type. The `settles` it needed and
 //!   the time they took are reported.
 //! - **v1-http is measured.** The reference printed the points generated and an estimate of
-//!   the request size for v1. Here the listener counts the points and bytes of the requests the
-//!   server accepted.
+//!   the request size for v1. Here the listener counts the points and the encoded bytes of the
+//!   requests the server accepted, so `bytes_ack` is the uncompressed size of what was sent.
 
 use std::collections::HashMap;
 use std::process::ExitCode;
@@ -60,6 +60,10 @@ use crate::EXIT_INCOMPLETE;
 const MIB: f64 = 1024.0 * 1024.0;
 /// How often a run's counters are read.
 const POLL: Duration = Duration::from_millis(1);
+/// How long after the last point is resolved the final counters are read. A chunk's points,
+/// its bytes and the listener's event are not updated in one step, and the run is over as soon
+/// as the points are.
+const TRAILING: Duration = Duration::from_millis(20);
 /// Distinct error texts kept per run.
 const MAX_ERROR_TEXTS: usize = 20;
 
@@ -254,7 +258,9 @@ pub struct Tracker {
 impl Tracker {
     /// Every error reported: the reference's `errs` column.
     pub fn total_events(&self) -> u64 {
-        self.v1_errors.load(Relaxed) + self.stream_errors.load(Relaxed) + self.drop_events.load(Relaxed)
+        self.v1_errors.load(Relaxed)
+            + self.stream_errors.load(Relaxed)
+            + self.drop_events.load(Relaxed)
     }
 
     pub fn stream_errors(&self) -> u64 {
@@ -282,18 +288,21 @@ impl Tracker {
 }
 
 impl NominalStreamListener for Tracker {
+    // In both v1 callbacks the points are counted last: they are what ends a run, and the
+    // supervisor reads the other counters as soon as it sees them.
     fn on_error(&self, error: &dyn std::error::Error, request: &WriteRequestNominal) {
-        self.v1_errors.fetch_add(1, Relaxed);
-        self.v1_failed_points
-            .fetch_add(request_points(request), Relaxed);
+        let points = request_points(request);
         self.record(format!("v1: {error}"));
+        self.v1_errors.fetch_add(1, Relaxed);
+        self.v1_failed_points.fetch_add(points, Relaxed);
     }
 
     fn on_success(&self, request: &WriteRequestNominal) {
+        let points = request_points(request);
+        let bytes = request.encoded_len() as u64;
+        self.v1_ok_bytes.fetch_add(bytes, Relaxed);
         self.v1_ok_requests.fetch_add(1, Relaxed);
-        self.v1_ok_points.fetch_add(request_points(request), Relaxed);
-        self.v1_ok_bytes
-            .fetch_add(request.encoded_len() as u64, Relaxed);
+        self.v1_ok_points.fetch_add(points, Relaxed);
     }
 
     fn on_write_stream_event(&self, event: &WriteStreamEvent<'_>) {
@@ -418,7 +427,8 @@ pub struct Outcome {
 
 impl Outcome {
     pub fn drain(&self) -> Option<Duration> {
-        self.produce.map(|produce| self.wall.saturating_sub(produce))
+        self.produce
+            .map(|produce| self.wall.saturating_sub(produce))
     }
 
     pub fn unresolved(&self) -> u64 {
@@ -519,9 +529,14 @@ pub fn supervise(
         let pushed = shared.pushed.load(Relaxed);
         let complete = active == 0 && counts.resolved() >= pushed;
         if complete || now >= deadline {
-            if !complete {
+            let counts = if complete {
+                // The time is taken above. The counters that trail the points are read here.
+                thread::sleep(TRAILING);
+                sample(stream, tracker)
+            } else {
                 shared.stop.store(true, Relaxed);
-            }
+                counts
+            };
             return Outcome {
                 complete,
                 pushed,
@@ -629,10 +644,19 @@ pub fn outcome_row(
         .set("messages_rejected", outcome.counts.messages_rejected)
         .set("messages_replayed", outcome.counts.messages_replayed)
         .set("reconnects", outcome.counts.reconnects)
-        .set("stream_errors", outcome.counts.stream_errors.max(tracker.stream_errors()))
+        .set(
+            "stream_errors",
+            outcome.counts.stream_errors.max(tracker.stream_errors()),
+        )
         .set("listener_events", tracker.total_events())
-        .set_some("ack_p50_ms", millis(outcome.counts.p50).map(|ms| decimal(ms, 2)))
-        .set_some("ack_p99_ms", millis(outcome.counts.p99).map(|ms| decimal(ms, 2)))
+        .set_some(
+            "ack_p50_ms",
+            millis(outcome.counts.p50).map(|ms| decimal(ms, 2)),
+        )
+        .set_some(
+            "ack_p99_ms",
+            millis(outcome.counts.p99).map(|ms| decimal(ms, 2)),
+        )
         .set("wall_secs", decimal(outcome.wall.as_secs_f64(), 4))
         .set_some(
             "produce_secs",
@@ -653,10 +677,7 @@ pub fn outcome_row(
             .set("window_points_acked", window.points)
             .set("window_pts_per_sec", decimal(window.pts_per_sec, 1))
             .set("window_mib_per_sec", decimal(window.mib_per_sec, 3))
-            .set(
-                "window_avg_chunk_bytes",
-                decimal(window.avg_chunk_bytes, 1),
-            );
+            .set("window_avg_chunk_bytes", decimal(window.avg_chunk_bytes, 1));
     }
     row
 }
@@ -694,7 +715,10 @@ fn push_entries(
     for (descriptor, points) in entries {
         let count = points_in(&points) as u64;
         let point_type = type_of(&points);
-        if types.get(&descriptor).is_some_and(|seen| *seen != point_type) {
+        if types
+            .get(&descriptor)
+            .is_some_and(|seen| *seen != point_type)
+        {
             let settling = Instant::now();
             let pushed = shared.pushed.load(Relaxed);
             while sample(stream, tracker).resolved() < pushed {
@@ -718,7 +742,7 @@ fn push_entries(
 fn print_header() {
     // The reference's columns, then this harness's own.
     println!(
-        "{:<22} {:<7} {:>8} {:>8} {:>10} {:>8} {:>7} {:>9} {:>5} {:>4} {:>7} {:>7} {:>4}  {:>8} {:>7} {:>7} {:>7} {:>7} {}",
+        "{:<22} {:<7} {:>8} {:>8} {:>10} {:>8} {:>7} {:>9} {:>5} {:>4} {:>7} {:>7} {:>4}  {:>8} {:>7} {:>7} {:>7} {:>7} status",
         "profile",
         "mode",
         "acked",
@@ -736,8 +760,7 @@ fn print_header() {
         "drop",
         "cli",
         "wall_s",
-        "settles",
-        "status"
+        "settles"
     );
 }
 
@@ -802,9 +825,12 @@ fn run_one(
         args,
         "live",
         format!(
-            "live/{}/{}/points={}/seed={}",
+            "live/{}/{}/k={}/w={}/s={}/points={}/seed={}",
             profile.name(),
             config.mode_name(),
+            config.pool_size,
+            config.window,
+            config.chunk_bytes,
             args.points,
             args.seed
         ),
@@ -891,6 +917,234 @@ mod tests {
 
     const RID: &str = "ri.catalog.main.dataset.11111111-2222-3333-4444-555555555555";
 
+    fn args(flags: &[&str]) -> Args {
+        match crate::args::parse(flags.iter().map(|flag| flag.to_string())) {
+            Ok(crate::args::Command::Run(args)) => *args,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_single_shot_stream_is_the_references() {
+        let args = args(&["--live"]);
+        let config = single_shot_config(&args, Profile::NoisySignals);
+        assert_eq!(config.mode_name(), "v2-none");
+        assert_eq!(config.pool_size, 4);
+        assert_eq!(config.window, 4);
+        assert_eq!(config.chunk_bytes, 4 * 1024 * 1024);
+        assert_eq!(config.byte_budget, 64 * 1024 * 1024);
+        assert_eq!(config.max_request_delay, Duration::from_millis(100));
+        assert_eq!(config.buffer_points, 250_000);
+        // `tiny-chunks` flushes every millisecond, as in the reference.
+        let tiny = single_shot_config(&args, Profile::TinyChunks);
+        assert_eq!(tiny.max_request_delay, Duration::from_millis(1));
+
+        let args = self::args(&[
+            "--live",
+            "--compression",
+            "zstd",
+            "--pool-size",
+            "8",
+            "--max-request-delay-ms",
+            "7",
+        ]);
+        let config = single_shot_config(&args, Profile::TinyChunks);
+        assert_eq!(config.mode_name(), "v2-zstd");
+        assert_eq!(config.compression_name(), "zstd");
+        assert_eq!(config.max_request_delay, Duration::from_millis(7));
+        let v1 = single_shot_config(
+            &self::args(&["--live", "--transport", "v1-http"]),
+            Profile::BestCase,
+        );
+        assert_eq!(v1.mode_name(), "v1-http");
+    }
+
+    #[test]
+    fn the_listener_counts_v1_requests_with_their_points_and_bytes() {
+        let entries = generate_entries(Profile::BestCase, 1_000, 42);
+        let request = crate::to_v1_request(&entries);
+        let tracker = Tracker::default();
+        tracker.on_success(&request);
+        tracker.on_success(&request);
+        assert_eq!(tracker.v1_ok_requests.load(Relaxed), 2);
+        assert_eq!(tracker.v1_ok_points.load(Relaxed), 2_000);
+        assert_eq!(
+            tracker.v1_ok_bytes.load(Relaxed),
+            2 * request.encoded_len() as u64
+        );
+        assert_eq!(tracker.total_events(), 0);
+        assert!(tracker.texts().is_empty());
+
+        let error = std::io::Error::other("connection refused");
+        tracker.on_error(&error, &request);
+        tracker.on_error(&error, &request);
+        assert_eq!(tracker.v1_failed_points.load(Relaxed), 2_000);
+        assert_eq!(tracker.total_events(), 2);
+        assert_eq!(tracker.texts(), ["2x v1: connection refused"]);
+    }
+
+    #[test]
+    fn the_listener_counts_v2_events_and_keeps_each_text_once() {
+        use nominal_streaming::write_stream::WriteStreamError;
+
+        let tracker = Tracker::default();
+        let rejected = WriteStreamError::Rejected("code=8 RESOURCE_EXHAUSTED".to_string());
+        let channels = [
+            (ChannelDescriptor::new("a"), 240),
+            (ChannelDescriptor::new("b"), 11),
+        ];
+        for _ in 0..2 {
+            tracker.on_write_stream_event(&WriteStreamEvent::PointsDropped {
+                error: &rejected,
+                channels: &channels,
+            });
+        }
+        tracker.on_write_stream_event(&WriteStreamEvent::StreamError {
+            stream_index: 3,
+            error: &rejected,
+        });
+        assert_eq!(tracker.total_events(), 3);
+        assert_eq!(tracker.stream_errors(), 1);
+        assert_eq!(tracker.dropped_points.load(Relaxed), 502);
+        let texts = tracker.texts();
+        assert_eq!(texts.len(), 2, "{texts:?}");
+        assert!(texts[0].starts_with("2x v2 points dropped: the server rejected a chunk"));
+        assert!(texts[0].contains("RESOURCE_EXHAUSTED"));
+        assert!(texts[1].starts_with("1x v2 stream error: "));
+
+        // No more than `MAX_ERROR_TEXTS` distinct texts are kept, and every event is counted.
+        for i in 0..100 {
+            let error = WriteStreamError::Rejected(format!("reason {i}"));
+            tracker.on_write_stream_event(&WriteStreamEvent::StreamError {
+                stream_index: 0,
+                error: &error,
+            });
+        }
+        assert_eq!(tracker.texts().len(), MAX_ERROR_TEXTS);
+        assert_eq!(tracker.total_events(), 103);
+    }
+
+    fn counts(points: u64, bytes: u64, messages: u64) -> Counts {
+        Counts {
+            points_acked: points,
+            bytes_acked: bytes,
+            messages_acked: messages,
+            ..Counts::default()
+        }
+    }
+
+    fn outcome() -> Outcome {
+        Outcome {
+            complete: true,
+            pushed: 1_000_000,
+            producers_blocked: 0,
+            counts: Counts {
+                points_dropped: 300,
+                points_refused: 200,
+                p50: Some(Duration::from_micros(123_400)),
+                ..counts(999_500, 20 << 20, 10)
+            },
+            wall: Duration::from_secs(8),
+            produce: Some(Duration::from_secs(7)),
+            window: Some((
+                Duration::from_secs(5),
+                counts(200_000, 4 << 20, 2),
+                counts(700_000, 14 << 20, 7),
+            )),
+            settles: 2,
+            settle: Duration::from_millis(250),
+        }
+    }
+
+    #[test]
+    fn rates_are_over_the_run_and_over_the_window() {
+        let outcome = outcome();
+        assert_eq!(outcome.counts.resolved(), 1_000_000);
+        assert_eq!(outcome.counts.rejected(), 500);
+        assert_eq!(outcome.unresolved(), 0);
+        assert_eq!(outcome.status(), "rejected");
+        assert_eq!(outcome.drain(), Some(Duration::from_secs(1)));
+        // The whole run, drain included: the reference's rate.
+        assert_eq!(outcome.pts_per_sec(), 999_500.0 / 8.0);
+        assert_eq!(outcome.mib_per_sec(), 2.5);
+        assert_eq!(outcome.avg_chunk_bytes(), (2 << 20) as f64);
+        // The window: the difference of the counters at its ends.
+        let window = outcome.window_rates().unwrap();
+        assert_eq!(window.points, 500_000);
+        assert_eq!(window.pts_per_sec, 100_000.0);
+        assert_eq!(window.mib_per_sec, 2.0);
+        assert_eq!(window.avg_chunk_bytes, (2 << 20) as f64);
+
+        let clean = Outcome {
+            counts: counts(1_000_000, 1, 1),
+            ..outcome.clone()
+        };
+        assert_eq!(clean.status(), "ok");
+        let incomplete = Outcome {
+            complete: false,
+            counts: counts(400_000, 1, 1),
+            window: None,
+            ..outcome
+        };
+        assert_eq!(incomplete.status(), "INCOMPLETE");
+        assert_eq!(incomplete.unresolved(), 600_000);
+        assert!(incomplete.window_rates().is_none());
+    }
+
+    #[test]
+    fn a_live_row_has_the_configuration_and_everything_measured() {
+        let args = args(&["--live", "--label", "ours", "--max-run-secs", "30"]);
+        let config = single_shot_config(&args, Profile::NoisySignals);
+        let tracker = Tracker::default();
+        let row = outcome_row(
+            &args,
+            "live",
+            "a-key".to_string(),
+            &config,
+            &outcome(),
+            &tracker,
+        );
+        for (column, value) in [
+            ("label", "ours"),
+            ("mode", "live"),
+            ("key", "a-key"),
+            ("status", "rejected"),
+            ("transport", "v2-grpc"),
+            ("compression", "none"),
+            ("pool_size", "4"),
+            ("window", "4"),
+            ("chunk_bytes", "4194304"),
+            ("byte_budget_bytes", "67108864"),
+            ("max_request_delay_ms", "100"),
+            ("max_points_per_record", "250000"),
+            ("max_run_secs", "30"),
+            ("points_pushed", "1000000"),
+            ("points_acked", "999500"),
+            ("points_dropped", "300"),
+            ("points_refused_before_send", "200"),
+            ("points_rejected_total", "500"),
+            ("points_unresolved", "0"),
+            ("messages_acked", "10"),
+            ("ack_p50_ms", "123.40"),
+            ("wall_secs", "8.0000"),
+            ("produce_secs", "7.0000"),
+            ("drain_secs", "1.0000"),
+            ("settles", "2"),
+            ("pts_per_sec", "124937.5"),
+            ("mib_per_sec", "2.500"),
+            ("window_secs", "5.0000"),
+            ("window_points_acked", "500000"),
+            ("window_pts_per_sec", "100000.0"),
+            ("window_mib_per_sec", "2.000"),
+        ] {
+            assert_eq!(row.get(column), Some(value), "{column}");
+        }
+        // No latency, no cell.
+        assert_eq!(row.get("ack_p99_ms"), None);
+        assert_eq!(millis_cell(None), "-");
+        assert_eq!(millis_cell(Some(Duration::from_micros(1_300))), "1.3");
+    }
+
     #[test]
     fn live_modes_refuse_to_run_without_an_explicit_api_url() {
         let error = live_env(&env_of(&[
@@ -937,7 +1191,10 @@ mod tests {
             ("NOMINAL_DATASET_RID", "not a rid"),
         ]))
         .unwrap_err();
-        assert!(error.contains("NOMINAL_DATASET_RID is not a valid"), "{error}");
+        assert!(
+            error.contains("NOMINAL_DATASET_RID is not a valid"),
+            "{error}"
+        );
         assert!(!error.contains("not a rid"), "{error}");
     }
 }

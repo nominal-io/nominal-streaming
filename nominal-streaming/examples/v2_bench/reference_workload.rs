@@ -1,11 +1,11 @@
 // The workloads of the reference harness, copied byte for byte from
-// `nominal-streaming/examples/v2_bench.rs` at commit 37abb40 (branch feat/v2-writestream-pass1):
-// lines 63-469 (the constants, `SeededRng`, `Profile`, `generate_entries`, `to_v1_request`) and
-// lines 560-577 (`count_points`). Do not edit or reformat below the marker: the same `--profile`,
-// `--points` and `--seed` must generate the same points on both branches, and
-// `checksum::tests::generators_match_the_reference` pins that. To check the copy:
+// `nominal-streaming/examples/v2_bench.rs` at commit 37abb40 (branch feat/v2-writestream-pass1),
+// lines 63-577: the constants, `SeededRng`, `Profile`, `generate_entries`, `to_v1_request`,
+// `to_v2_chunk` (the chunk the reference builds by hand and measures offline) and `count_points`.
+// Do not edit or reformat below this comment: the same `--profile`, `--points` and `--seed` must
+// generate the same points on both branches, and `checksum::tests` pins that. To check the copy:
 //
-//   diff <(git show 37abb40:nominal-streaming/examples/v2_bench.rs | sed -n '63,469p;560,577p') \
+//   diff <(git show 37abb40:nominal-streaming/examples/v2_bench.rs | sed -n '63,577p') \
 //        <(tail -n +12 nominal-streaming/examples/v2_bench/reference_workload.rs)
 //
 // This file is `include!`d into the example's root, so rustfmt leaves it alone.
@@ -415,6 +415,96 @@ fn to_v1_request(entries: &[(ChannelDescriptor, PointsType)]) -> WriteRequestNom
         series,
         session_name: None,
     }
+}
+
+fn to_v2_chunk(entries: &[(ChannelDescriptor, PointsType)]) -> WriteChunk {
+    let mut channels = Vec::with_capacity(entries.len());
+    for (idx, (_, pts)) in entries.iter().enumerate() {
+        let schema_id = (idx as u32) + 1;
+        let (timestamps, values) = match pts {
+            PointsType::DoublePoints(DoublePoints { points }) => (
+                points
+                    .iter()
+                    .map(|p| p.timestamp.unwrap_or_default())
+                    .collect(),
+                values::Values::Doubles(Doubles {
+                    values: points.iter().map(|p| p.value).collect(),
+                }),
+            ),
+            PointsType::StringPoints(StringPoints { points }) => (
+                points
+                    .iter()
+                    .map(|p| p.timestamp.unwrap_or_default())
+                    .collect(),
+                values::Values::Strings(Strings {
+                    values: points.iter().map(|p| p.value.clone()).collect(),
+                }),
+            ),
+            PointsType::IntegerPoints(IntegerPoints { points }) => (
+                points
+                    .iter()
+                    .map(|p| p.timestamp.unwrap_or_default())
+                    .collect(),
+                values::Values::Ints(Ints {
+                    values: points.iter().map(|p| p.value).collect(),
+                }),
+            ),
+            PointsType::StructPoints(StructPoints { points }) => (
+                points
+                    .iter()
+                    .map(|p| p.timestamp.unwrap_or_default())
+                    .collect(),
+                values::Values::Structs(Structs {
+                    values: points.iter().map(|p| p.json_string.clone()).collect(),
+                }),
+            ),
+            PointsType::ArrayPoints(ArrayPoints {
+                array_type: Some(ArrayType::DoubleArrayPoints(DoubleArrayPoints { points })),
+            }) => (
+                points
+                    .iter()
+                    .map(|p| p.timestamp.unwrap_or_default())
+                    .collect(),
+                values::Values::DoubleArrays(DoubleArrays {
+                    arrays: points
+                        .iter()
+                        .map(|p| DoubleArray {
+                            values: p.value.clone(),
+                        })
+                        .collect(),
+                }),
+            ),
+            PointsType::ArrayPoints(ArrayPoints {
+                array_type: Some(ArrayType::StringArrayPoints(StringArrayPoints { points })),
+            }) => (
+                points
+                    .iter()
+                    .map(|p| p.timestamp.unwrap_or_default())
+                    .collect(),
+                values::Values::StringArrays(StringArrays {
+                    arrays: points
+                        .iter()
+                        .map(|p| StringArray {
+                            values: p.value.clone(),
+                        })
+                        .collect(),
+                }),
+            ),
+            _ => continue,
+        };
+        channels.push(ChannelData {
+            schema_id,
+            data: Some(channel_data::Data::Points(PointData {
+                axes: Some(AxisValues {
+                    domain: Some(axis_values::Domain::Time(TimeAxisValues { timestamps })),
+                }),
+                values: Some(Values {
+                    values: Some(values),
+                }),
+            })),
+        });
+    }
+    WriteChunk { channels }
 }
 
 fn count_points(entries: &[(ChannelDescriptor, PointsType)]) -> usize {
