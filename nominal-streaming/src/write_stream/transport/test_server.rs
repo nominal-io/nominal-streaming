@@ -268,10 +268,6 @@ impl ClosedPort {
         Self { socket, addr }
     }
 
-    pub fn addr(&self) -> SocketAddr {
-        self.addr
-    }
-
     /// The base API URL to give the connector.
     pub fn url(&self) -> String {
         format!("http://{}", self.addr)

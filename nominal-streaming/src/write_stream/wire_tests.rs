@@ -9,7 +9,10 @@
 //! it to, and [`accepted_points`] checks what it was sent.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::future::Future;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -37,6 +40,7 @@ use crate::write_stream::end_to_end_tests::double_key;
 use crate::write_stream::end_to_end_tests::double_points;
 use crate::write_stream::end_to_end_tests::doubles;
 use crate::write_stream::end_to_end_tests::drop_within;
+use crate::write_stream::end_to_end_tests::happens_within;
 use crate::write_stream::end_to_end_tests::nanos;
 use crate::write_stream::end_to_end_tests::push_every_type;
 use crate::write_stream::end_to_end_tests::runtime;
@@ -44,6 +48,7 @@ use crate::write_stream::end_to_end_tests::settled;
 use crate::write_stream::end_to_end_tests::wait_for;
 use crate::write_stream::end_to_end_tests::Points;
 use crate::write_stream::end_to_end_tests::PATIENCE;
+use crate::write_stream::end_to_end_tests::WATCH;
 use crate::write_stream::testing::chunk_timestamps;
 use crate::write_stream::testing::column_points;
 use crate::write_stream::testing::validation_error;
@@ -667,6 +672,62 @@ fn a_server_killed_with_chunks_unanswered_gets_them_again_when_it_is_back() {
     });
 }
 
+/// A connection that is lost while nothing is unanswered has cost nothing: there is nothing to
+/// replay and nothing to drop. The call is replaced when there is data again, and listeners,
+/// who are told of streams that failed, have nothing to hear about.
+///
+/// The session does this for a call whose transport stops taking requests while its response
+/// stream stays silent. A tonic channel reports the loss the other way round: the response
+/// stream ends first, with `UNKNOWN: h2 protocol error: error reading a body from connection`.
+#[test]
+#[ignore = "bug: a connection lost while the stream is idle is reported to listeners as \
+            StreamEnded(\"UNKNOWN: h2 protocol error: error reading a body from connection\"), \
+            with nothing unanswered"]
+fn a_connection_lost_while_the_stream_is_idle_is_replaced_without_an_error() {
+    bounded(|| {
+        let mut server = TestServer::start();
+        let first = accept_everything(&mut server);
+        let mut client = Client::connect(&server.url(), opts(one_stream()));
+        let channel = ChannelDescriptor::with_tags("pressure", [("site", "a")]);
+        client.stream().enqueue(&channel, doubles(0..10));
+        client.settled(10);
+
+        // The server goes away with every chunk answered, and comes back.
+        let mut server = server.restart();
+        let second = accept_everything(&mut server);
+        // A client that takes this in its stride gives no sign of having noticed, so there is
+        // nothing to wait for but the time it takes: far less than this, on loopback.
+        let reported_while_idle =
+            happens_within(WATCH, || !client.listener.stream_errors().is_empty());
+
+        // The stream is still open, and delivers what comes next on a new call.
+        client.stream().enqueue(&channel, doubles(10..20));
+        let metrics = client.settled(20);
+        client.close();
+
+        assert!(
+            !reported_while_idle,
+            "a lost connection was reported with nothing unanswered: {:?}",
+            client.listener.stream_errors()
+        );
+        assert_eq!(client.listener.stream_errors(), vec![]);
+        assert_eq!(client.listener.dropped(), vec![]);
+
+        let expected: Points = [(double_key(&channel), double_points(0..10))].into();
+        assert_eq!(accepted_points(&first.calls()), expected);
+        let calls = second.calls();
+        assert_eq!(calls.len(), 1);
+        assert!(is_declaration(&calls[0].requests[0].0), "{:?}", calls[0]);
+        let expected: Points = [(double_key(&channel), double_points(10..20))].into();
+        assert_eq!(accepted_points(&calls), expected);
+        assert_eq!(metrics.points_acked, 20);
+        assert_eq!(metrics.dropped_points, 0);
+        assert_eq!(metrics.reconnects, 1);
+        // Nothing was unanswered, so nothing was sent twice.
+        assert_eq!(metrics.replayed_messages, 0);
+    });
+}
+
 /// RFC §6.4, "Timeouts and retries": a stream whose oldest message waits longer than the
 /// liveness timeout is dead. "Cancel it, open a new stream, declare schemas again, and replay
 /// the whole queue."
@@ -911,58 +972,123 @@ fn a_call_ended_for_the_token_mid_stream_is_reported_and_replayed_after_the_back
     });
 }
 
-/// What the client does today when the server answers single chunks with an auth code, and
-/// keeps the call open. RFC §8 Q6 describes a token that expires mid-stream as one that "fails
-/// every chunk until the client reconnects with a new one".
+/// RFC §8 Q6: a token that expires mid-stream "fails every chunk until the client reconnects
+/// with a new one". The server answers each chunk with `Rejected` and an auth code, and keeps
+/// the call open.
 ///
-/// Each chunk is an ordinary `Rejected`: its points are dropped and reported, the stream does
-/// not reconnect, and listeners get no `Auth` error. Whether that is what §6.1's "reported to
-/// listeners and the stream reconnects with backoff" asks for is an open question. If the rule
-/// changes, so does this test.
+/// Such an answer says nothing about the chunk it answers, so the chunk is not dropped. The
+/// client treats it as §6.1 treats a call that ends for the token: it gives the call up, reports
+/// `Auth`, and sends everything again on a new call after the backoff. Pass 1 can't change the
+/// token, so the new call carries the same one, and the points wait until the server takes it.
 #[test]
-fn chunks_rejected_for_the_token_are_dropped_as_rejected_and_the_call_stays() {
+fn chunks_rejected_for_the_token_are_kept_and_arrive_once_the_server_takes_it() {
     bounded(|| {
+        const REFUSALS: usize = 4;
+        const INITIAL: Duration = Duration::from_millis(20);
+        const MAX: Duration = Duration::from_millis(80);
+
         let mut server = TestServer::start();
-        let seen = serve(&mut server, |_, request| match request {
-            Some(request) if holds_point(request, 10) || holds_point(request, 20) => {
-                Reply::Reject(Code::Unauthenticated, "the token has expired")
-            }
-            _ => Reply::Accept,
-        });
-        let mut client = Client::connect(&server.url(), opts(one_stream()));
+        // The token expires right after the first chunk. A call is judged as it opens, the way
+        // a token is: one that opens before the test says the token is good again has every
+        // later chunk rejected, for as long as it lives.
+        let token_is_good = Arc::new(AtomicBool::new(false));
+        let refusing = Mutex::new(HashSet::new());
+        let seen = {
+            let token_is_good = Arc::clone(&token_is_good);
+            serve(&mut server, move |call, request| match request {
+                None => {
+                    if !token_is_good.load(Ordering::Acquire) {
+                        refusing.lock().insert(call);
+                    }
+                    Reply::Accept
+                }
+                Some(request)
+                    if refusing.lock().contains(&call)
+                        && !is_declaration(request)
+                        && !holds_point(request, 0) =>
+                {
+                    Reply::Reject(Code::Unauthenticated, "the token has expired")
+                }
+                Some(_) => Reply::Accept,
+            })
+        };
+        let mut client = Client::connect(
+            &server.url(),
+            opts(
+                WriteStreamOpts::default()
+                    .with_streams(1)
+                    .with_reconnect_backoff(INITIAL, MAX),
+            ),
+        );
         let channel = ChannelDescriptor::with_tags("pressure", [("site", "a")]);
+
+        // The stream works, and then the token expires under it.
         client.stream().enqueue(&channel, doubles(0..10));
         client.settled(10);
         client.stream().enqueue(&channel, doubles(10..20));
-        client.settled(20);
+        wait_for("the server to refuse the token on four calls", || {
+            let refusals = client.listener.stream_errors().len();
+            (refusals >= REFUSALS)
+                .then_some(())
+                .ok_or(format!("{refusals} stream errors"))
+        });
+        // Nothing was given up meanwhile, and nothing more got through.
+        let refused = client.metrics();
+        assert_eq!(refused.points_acked, 10);
+        assert_eq!(refused.dropped_points, 0);
+        assert_eq!(refused.rejected_messages, 0);
+        assert!(refused.in_flight_bytes > 0, "{refused:?}");
+        assert_eq!(client.dropped(), vec![]);
+
+        // What is pushed while the token is refused is kept as well. Then the server takes the
+        // token again.
         client.stream().enqueue(&channel, doubles(20..30));
+        token_is_good.store(true, Ordering::Release);
         let metrics = client.settled(30);
         client.close();
 
-        let rejected =
-            WriteStreamError::Rejected("UNAUTHENTICATED: the token has expired".to_string());
-        assert_eq!(
-            client.dropped(),
-            vec![
-                DroppedPoints {
-                    error: rejected.clone(),
-                    channels: vec![(channel.clone(), 10)],
-                },
-                DroppedPoints {
-                    error: rejected,
-                    channels: vec![(channel.clone(), 10)],
-                },
-            ]
-        );
-        assert_eq!(client.listener.stream_errors(), vec![]);
+        // Every refusal reached the listener as what it is, and no chunk was reported dropped.
+        let errors = client.listener.stream_errors();
+        assert!(errors.len() >= REFUSALS, "{errors:?}");
+        let refused = WriteStreamError::Auth("UNAUTHENTICATED: the token has expired".to_string());
+        for error in &errors {
+            assert_eq!(error, &(0, refused.clone()));
+        }
+        assert_eq!(client.dropped(), vec![]);
 
+        // One call for each refusal and one that worked, with the same token every time. Each
+        // came later than the one before it by the backoff: a wait that doubles up to the
+        // maximum, and does not start over, since no chunk was accepted in between. A timer
+        // never fires early, and the server notes a call before it answers on it, so a gap is
+        // never shorter than its delay.
         let calls = seen.calls();
-        assert_eq!(calls.len(), 1, "the stream did not reconnect");
-        let expected: Points = [(double_key(&channel), double_points(0..10))].into();
+        assert_eq!(calls.len(), errors.len() + 1);
+        for call in &calls {
+            assert_eq!(call.header("authorization"), Some("Bearer test-token"));
+        }
+        for (refusal, pair) in calls.windows(2).enumerate() {
+            let gap = pair[1].arrived_at.duration_since(pair[0].arrived_at);
+            let delay = MAX.min(INITIAL * 2u32.pow(refusal.min(8) as u32));
+            assert!(
+                gap >= delay,
+                "the call after refusal {} came after {gap:?}, sooner than {delay:?}",
+                refusal + 1
+            );
+        }
+
+        // Once the server takes the token, everything arrives, once and in order.
+        let expected: Points = [(double_key(&channel), double_points(0..30))].into();
         assert_eq!(accepted_points(&calls), expected);
-        assert_eq!(metrics.points_acked, 10);
-        assert_eq!(metrics.dropped_points, 20);
-        assert_eq!(metrics.rejected_messages, 2);
-        assert_eq!(metrics.reconnects, 0);
+        assert_eq!(metrics.points_acked, 30);
+        assert_eq!(metrics.dropped_points, 0);
+        assert_eq!(metrics.client_rejected_points, 0);
+        assert_eq!(metrics.rejected_messages, 0);
+        assert_eq!(metrics.reconnects, errors.len() as u64);
+        assert_eq!(metrics.stream_errors, errors.len() as u64);
+        // The chunk the token was first refused on went out again on every call after that.
+        assert!(
+            metrics.replayed_messages >= errors.len() as u64,
+            "{metrics:?}"
+        );
     });
 }

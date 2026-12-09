@@ -143,7 +143,6 @@ pub(crate) fn schema_entry(
             channel_type,
         },
         stream_index: 0,
-        encoded_len: proto.encoded_len(),
         refusal: Default::default(),
         proto,
     })
@@ -531,6 +530,7 @@ struct Faults {
     open_failures: Option<PerCall<Status>>,
     end_after: Option<PerCall<(usize, End)>>,
     stall_after: Option<PerCall<usize>>,
+    reject_every_chunk: Option<PerCall<Status>>,
     lose_acks: usize,
     response_delay: Duration,
     /// `None` is no limit.
@@ -742,6 +742,17 @@ impl FakeChannelWriter {
         self.shared.state.lock().faults.stall_after = Some(PerCall {
             calls_left: times,
             value: responses,
+        });
+    }
+
+    /// Each of the next `times` calls that open answers every chunk with `Rejected` carrying
+    /// `status`, for as long as the call lives, and writes none of them. Declarations are
+    /// accepted. This is a server that does not take the call's token: RFC §8 Q6, a token that
+    /// "fails every chunk until the client reconnects".
+    pub fn reject_every_chunk_of_calls(&self, times: usize, status: Status) {
+        self.shared.state.lock().faults.reject_every_chunk = Some(PerCall {
+            calls_left: times,
+            value: status,
         });
     }
 
@@ -996,6 +1007,7 @@ impl StreamConnector for FakeChannelWriter {
             responses_sent: 0,
             end_after: PerCall::take(&mut state.faults.end_after),
             stall_after: PerCall::take(&mut state.faults.stall_after),
+            reject_every_chunk: PerCall::take(&mut state.faults.reject_every_chunk),
             read_ahead: state.faults.read_ahead.unwrap_or(usize::MAX),
         };
         drop(state);
@@ -1026,8 +1038,13 @@ impl Stream for Responses {
         let this = self.get_mut();
         let item = std::task::ready!(this.receiver.poll_recv(cx));
         if matches!(item, Some(Ok(_))) {
+            // Counted under the lock. The server moves a message from the queue to the call's
+            // log in two steps, and the second needs this lock. A count of the queue taken
+            // before it could be followed by both, and the message would be counted twice: once
+            // as queued and once as read.
+            let mut state = this.shared.state.lock();
             let queued = this.queue.queued();
-            this.shared.state.lock().answer_taken(this.index, queued);
+            state.answer_taken(this.index, queued);
         }
         Poll::Ready(item)
     }
@@ -1079,6 +1096,8 @@ struct ServerCall {
     responses_sent: usize,
     end_after: Option<(usize, End)>,
     stall_after: Option<usize>,
+    /// The status every chunk of this call is rejected with, if the call's token is not taken.
+    reject_every_chunk: Option<Status>,
     read_ahead: usize,
 }
 
@@ -1350,6 +1369,9 @@ impl ServerCall {
 
     /// `SchemaRegistry.toWriteRequests` and the write: all of the chunk or none of it.
     fn write(&mut self, state: &mut State, chunk: &WriteChunk) -> Result<(), RpcStatus> {
+        if let Some(status) = &self.reject_every_chunk {
+            return Err(rejection(status.code(), status.message()));
+        }
         let faults = &mut state.faults;
         if let Some((status, predicate)) = &faults.reject_chunk {
             if predicate(chunk) {
@@ -1564,14 +1586,6 @@ impl ManualCall {
     pub fn accept(&self, sequence_numbers: &[u64]) {
         self.respond(Response::Accepted(Accepted {
             sequence_numbers: sequence_numbers.to_vec(),
-        }));
-    }
-
-    /// Answers `Rejected` for `sequence_number`.
-    pub fn reject(&self, sequence_number: u64, code: Code, message: &str) {
-        self.respond(Response::Rejected(Rejected {
-            sequence_number,
-            status: Some(rejection(code, message)),
         }));
     }
 

@@ -46,10 +46,6 @@
 //! | `accounting` | What happens to points when they leave the pipeline |
 //! | `metrics` | Counters and the ack-latency histogram |
 
-// The modules below are filled in by separate changes; the contract in this file is what they
-// share. Remove once every item is used.
-#![allow(dead_code)]
-
 mod accounting;
 mod budget;
 mod chunk;
@@ -518,8 +514,6 @@ pub(crate) struct SchemaEntry {
     /// The declaration to send. `schema_id`, `dataset_rid`, `channel`, `tags` and `type` are
     /// set; `unit` and `session_name` are left unset in this pass.
     pub proto: Schema,
-    /// `proto.encoded_len()`, counted against the stream's schema byte budget.
-    pub encoded_len: usize,
     /// Set once the server has refused this schema for good. See [`SchemaEntry::refuse`].
     pub refusal: OnceLock<String>,
 }
@@ -769,7 +763,6 @@ mod contract_tests {
             },
             stream_index: 0,
             proto: Schema::default(),
-            encoded_len: 0,
             refusal: Default::default(),
         };
         assert_eq!(entry.refusal(), None);

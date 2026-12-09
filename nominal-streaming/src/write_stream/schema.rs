@@ -30,8 +30,9 @@ type Answer = Result<Arc<SchemaEntry>, WriteStreamError>;
 /// one stream by a stable hash of the key, and stays there. A key that would push its stream
 /// over `MAX_SCHEMAS_PER_STREAM` or `MAX_SCHEMA_BYTES_PER_STREAM` is refused.
 ///
-/// Shared by the two batch threads, so it synchronises internally. Lookups of known keys take a
-/// read lock and don't block each other.
+/// On the v2 path one batch thread makes every call. The registry synchronises internally all the
+/// same, so it does not depend on that: lookups of known keys take a read lock and don't block
+/// each other.
 ///
 /// # Refusals
 ///
@@ -80,7 +81,7 @@ struct Answers {
 #[derive(Debug, Clone, Copy, Default)]
 struct StreamUsage {
     schemas: usize,
-    /// The sum of `SchemaEntry::encoded_len` over the stream's schemas.
+    /// The sum of the encoded sizes of the stream's schemas.
     schema_bytes: usize,
 }
 
@@ -234,7 +235,6 @@ impl State {
             },
             stream_index,
             proto,
-            encoded_len,
             refusal: Default::default(),
         }))
     }
@@ -330,7 +330,6 @@ mod tests {
                 unit: None,
             }
         );
-        assert_eq!(entry.encoded_len, entry.proto.encoded_len());
 
         let untagged = registry
             .get_or_register(&channel(0), ChannelType::String)
@@ -478,8 +477,8 @@ mod tests {
             }
         };
 
-        let schema_bytes: usize = admitted.iter().map(|entry| entry.encoded_len).sum();
-        let next_len = admitted[0].encoded_len;
+        let schema_bytes: usize = admitted.iter().map(|entry| entry.proto.encoded_len()).sum();
+        let next_len = admitted[0].proto.encoded_len();
         assert!(admitted.len() < MAX_SCHEMAS_PER_STREAM);
         assert!(schema_bytes <= MAX_SCHEMA_BYTES_PER_STREAM);
         assert!(schema_bytes + next_len > MAX_SCHEMA_BYTES_PER_STREAM);

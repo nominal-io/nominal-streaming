@@ -128,7 +128,8 @@ pub(crate) struct BuildOutput {
 /// chunk, each chunk for one stream.
 ///
 /// It builds columnar `ChannelData` straight from the buffered points, without going through a
-/// v1 `WriteRequestNominal`. Shared by the two batch threads.
+/// v1 `WriteRequestNominal`. On the v2 path one batch thread makes every call, so builds never
+/// overlap.
 ///
 /// # What is not sent
 ///
@@ -1758,7 +1759,6 @@ mod tests {
             },
             stream_index: 0,
             proto: Schema::default(),
-            encoded_len: 0,
             refusal: Default::default(),
         })
     }

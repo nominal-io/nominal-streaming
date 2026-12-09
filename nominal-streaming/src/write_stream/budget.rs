@@ -55,10 +55,6 @@ impl ByteBudget {
     pub fn in_use(&self) -> usize {
         *self.used.lock()
     }
-
-    pub fn capacity(&self) -> usize {
-        self.capacity
-    }
 }
 
 #[cfg(test)]
