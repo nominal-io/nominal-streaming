@@ -47,6 +47,7 @@ use tokio::sync::mpsc;
 use tokio::sync::Notify;
 use tracing::debug;
 
+use self::budget::BudgetPermit;
 use self::budget::ByteBudget;
 use self::chunk_builder::StreamBuffer;
 use self::error::notify_listener;
@@ -162,6 +163,27 @@ impl CompletionLatch {
 /// or is dropped by a shut-down runtime can never strand a waiter.
 pub(crate) struct DoneOnDrop(Arc<CompletionLatch>);
 
+/// Estimated encoded bytes per point used by [`V2Backend::has_capacity`]: an 8-byte timestamp
+/// and 8-byte value plus protobuf framing for a numeric point.
+const ESTIMATED_BYTES_PER_POINT: usize = 24;
+
+/// Where one enqueued batch of points goes, decided before any budget is reserved.
+enum Admission {
+    /// No points to buffer.
+    Empty,
+    /// Rejected client-side; reported and dropped once the batch is taken.
+    Rejected {
+        kind: V2StreamErrorKind,
+        reason: String,
+        count: usize,
+    },
+    Accepted {
+        schema_id: u32,
+        stream_index: usize,
+        estimated_bytes: usize,
+    },
+}
+
 impl Drop for DoneOnDrop {
     fn drop(&mut self) {
         self.0.done_one();
@@ -196,13 +218,14 @@ impl V2Backend {
         max_request_delay: Duration,
         listener: Arc<dyn NominalStreamListener>,
         fallback: Option<AvroFileConsumer>,
+        tls_config: Option<rustls::ClientConfig>,
     ) -> Result<Self, String> {
         let origin = grpc_origin_from_api_url(base_api_url)?;
         // `connect_with_connector_lazy` spawns tonic's connection driver on the ambient Tokio
         // runtime, so enter `handle` to support sync Rust and Python callers outside the runtime.
         let channel = {
             let _guard = handle.enter();
-            build_tonic_channel(origin, CONNECT_TIMEOUT)?
+            build_tonic_channel(origin, CONNECT_TIMEOUT, tls_config)?
         };
         Self::from_channel(
             channel,
@@ -235,9 +258,15 @@ impl V2Backend {
         let dataset_rid_str = dataset_rid.as_str();
         validate_dataset_rid(dataset_rid_str)?;
 
-        let client = GrpcWriteStreamClient::new(channel, token, agent, opts.compression)?;
-        let registry = PoolSchemaRegistry::new(dataset_rid_str.to_string(), opts.pool_size);
         let metrics = V2StreamMetrics::new();
+        let client = GrpcWriteStreamClient::new(
+            channel,
+            token,
+            agent,
+            opts.compression,
+            metrics.wire_bytes_counter(),
+        )?;
+        let registry = PoolSchemaRegistry::new(dataset_rid_str.to_string(), opts.pool_size);
         let completion = CompletionLatch::new(opts.pool_size);
 
         // Split the total memory budget evenly across streams so one stalled stream can never
@@ -296,77 +325,53 @@ impl V2Backend {
         })
     }
 
-    pub(crate) fn enqueue(
-        &self,
-        channel_descriptor: &ChannelDescriptor,
-        new_points: impl IntoPoints,
-    ) {
-        let points = new_points.into_points();
-        let count = points_len(&points);
+    /// Decides where `points` go without reserving budget or reporting anything, so a
+    /// non-blocking caller that is turned away can retry the same batch later.
+    fn admit(&self, channel_descriptor: &ChannelDescriptor, points: &PointsType) -> Admission {
+        let count = points_len(points);
         if count == 0 {
-            return;
+            return Admission::Empty;
         }
-
-        if let Err(reason) = validate_channel_descriptor(channel_descriptor) {
-            self.report_client_error(
-                V2StreamErrorKind::ClientValidation,
-                reason,
-                channel_descriptor,
-                count,
-            );
-            return;
-        }
-
-        let Some(channel_type) = channel_type_of(&points) else {
-            self.report_client_error(
-                V2StreamErrorKind::ClientValidation,
-                "points array type is unset".to_string(),
-                channel_descriptor,
-                count,
-            );
-            return;
+        let reject = |kind, reason| Admission::Rejected {
+            kind,
+            reason,
+            count,
         };
 
-        if let Err(reason) = validate_points(&points) {
-            self.report_client_error(
+        if let Err(reason) = validate_channel_descriptor(channel_descriptor) {
+            return reject(V2StreamErrorKind::ClientValidation, reason);
+        }
+        let Some(channel_type) = channel_type_of(points) else {
+            return reject(
                 V2StreamErrorKind::ClientValidation,
-                reason,
-                channel_descriptor,
-                count,
+                "points array type is unset".to_string(),
             );
-            return;
+        };
+        if let Err(reason) = validate_points(points) {
+            return reject(V2StreamErrorKind::ClientValidation, reason);
         }
 
-        let (schema_id, stream_index) = match self
+        match self
             .registry
             .get_or_register(channel_descriptor, channel_type)
         {
-            Ok(pair) => pair,
+            Ok((schema_id, stream_index)) => Admission::Accepted {
+                schema_id,
+                stream_index,
+                estimated_bytes: estimate_points_encoded_bytes(points).max(1),
+            },
             Err(AdmissionError::BudgetExceeded(reason)) => {
-                self.report_client_error(
-                    V2StreamErrorKind::SchemaBudgetExceeded,
-                    reason,
-                    channel_descriptor,
-                    count,
-                );
-                return;
+                reject(V2StreamErrorKind::SchemaBudgetExceeded, reason)
             }
+            // Fail fast: the schema is never declared again and holds no byte budget (it still
+            // counts toward the per-stream schema limit).
             Err(AdmissionError::Refused(reason)) => {
-                // Fail fast: the schema is never declared again and holds no byte budget
-                // (it still counts toward the per-stream schema limit).
-                self.report_client_error(
-                    V2StreamErrorKind::DeclarationRejected,
-                    reason,
-                    channel_descriptor,
-                    count,
-                );
-                return;
+                reject(V2StreamErrorKind::DeclarationRejected, reason)
             }
-        };
+        }
+    }
 
-        let estimated = estimate_points_encoded_bytes(&points).max(1);
-        let permit = self.budgets[stream_index]
-            .acquire_blocking_with_wake(estimated, || self.buffers[stream_index].wake());
+    fn push(&self, schema_id: u32, stream_index: usize, points: PointsType, permit: BudgetPermit) {
         self.buffers[stream_index].push(
             schema_id,
             points,
@@ -376,10 +381,161 @@ impl V2Backend {
         );
     }
 
+    pub(crate) fn enqueue(
+        &self,
+        channel_descriptor: &ChannelDescriptor,
+        new_points: impl IntoPoints,
+    ) {
+        let points = new_points.into_points();
+        match self.admit(channel_descriptor, &points) {
+            Admission::Empty => {}
+            Admission::Rejected {
+                kind,
+                reason,
+                count,
+            } => self.report_client_error(kind, reason, channel_descriptor, count),
+            Admission::Accepted {
+                schema_id,
+                stream_index,
+                estimated_bytes,
+            } => {
+                let permit = self.budgets[stream_index]
+                    .acquire_blocking_with_wake(estimated_bytes, || {
+                        self.buffers[stream_index].wake()
+                    });
+                self.push(schema_id, stream_index, points, permit);
+            }
+        }
+    }
+
     pub(crate) fn enqueue_many(&self, entries: Vec<(ChannelDescriptor, PointsType)>) {
         for (channel_descriptor, points) in entries {
             self.enqueue(&channel_descriptor, points);
         }
+    }
+
+    /// Non-blocking [`Self::enqueue`]: hands `points` back when the target stream's byte budget
+    /// is full (waking that stream so it flushes, or spills under stall pressure) or the stream
+    /// is shutting down. Invalid points are reported and dropped exactly like `enqueue`, and
+    /// count as handled so callers never retry them.
+    pub(crate) fn try_enqueue(
+        &self,
+        channel_descriptor: &ChannelDescriptor,
+        new_points: impl IntoPoints,
+    ) -> Result<(), PointsType> {
+        let points = new_points.into_points();
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err(points);
+        }
+        match self.admit(channel_descriptor, &points) {
+            Admission::Empty => Ok(()),
+            Admission::Rejected {
+                kind,
+                reason,
+                count,
+            } => {
+                self.report_client_error(kind, reason, channel_descriptor, count);
+                Ok(())
+            }
+            Admission::Accepted {
+                schema_id,
+                stream_index,
+                estimated_bytes,
+            } => match self.budgets[stream_index].try_acquire(estimated_bytes) {
+                Some(permit) => {
+                    self.push(schema_id, stream_index, points, permit);
+                    Ok(())
+                }
+                None => {
+                    self.buffers[stream_index].wake();
+                    Err(points)
+                }
+            },
+        }
+    }
+
+    /// Non-blocking [`Self::enqueue_many`] with all-or-nothing admission: either every entry is
+    /// taken (drained from `entries`, keeping its capacity) and `true` returned, or no budget is
+    /// kept, nothing is reported, `entries` is left untouched, and `false` is returned.
+    pub(crate) fn try_enqueue_many(
+        &self,
+        entries: &mut Vec<(ChannelDescriptor, PointsType)>,
+    ) -> bool {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return false;
+        }
+        let admissions: Vec<Admission> = entries
+            .iter()
+            .map(|(channel_descriptor, points)| self.admit(channel_descriptor, points))
+            .collect();
+
+        let mut bytes_per_stream = vec![0usize; self.budgets.len()];
+        for admission in &admissions {
+            if let Admission::Accepted {
+                stream_index,
+                estimated_bytes,
+                ..
+            } = admission
+            {
+                bytes_per_stream[*stream_index] += estimated_bytes;
+            }
+        }
+
+        // Reserve every target stream up front; any refusal drops the permits taken so far.
+        let mut permits: Vec<Option<BudgetPermit>> = Vec::with_capacity(self.budgets.len());
+        let mut full_streams = Vec::new();
+        for (stream_index, &bytes) in bytes_per_stream.iter().enumerate() {
+            if bytes == 0 {
+                permits.push(None);
+                continue;
+            }
+            match self.budgets[stream_index].try_acquire(bytes) {
+                Some(permit) => permits.push(Some(permit)),
+                None => {
+                    permits.push(None);
+                    full_streams.push(stream_index);
+                }
+            }
+        }
+        if !full_streams.is_empty() {
+            drop(permits);
+            for stream_index in full_streams {
+                self.buffers[stream_index].wake();
+            }
+            return false;
+        }
+
+        for ((channel_descriptor, points), admission) in entries.drain(..).zip(admissions) {
+            match admission {
+                Admission::Empty => {}
+                Admission::Rejected {
+                    kind,
+                    reason,
+                    count,
+                } => self.report_client_error(kind, reason, &channel_descriptor, count),
+                Admission::Accepted {
+                    schema_id,
+                    stream_index,
+                    estimated_bytes,
+                } => {
+                    let permit = permits[stream_index]
+                        .as_mut()
+                        .expect("a permit was reserved for every target stream")
+                        .split_off(estimated_bytes);
+                    self.push(schema_id, stream_index, points, permit);
+                }
+            }
+        }
+        true
+    }
+
+    /// Whether a batch of `point_count` points would currently be admitted by every stream's
+    /// byte budget without blocking. The byte size is a conservative estimate
+    /// ([`ESTIMATED_BYTES_PER_POINT`] per point); actual admission depends on the encoded size.
+    pub(crate) fn has_capacity(&self, point_count: usize) -> bool {
+        let bytes = point_count.saturating_mul(ESTIMATED_BYTES_PER_POINT);
+        !self.shutting_down.load(Ordering::Acquire)
+            && self.budgets.iter().all(|budget| budget.has_capacity(bytes))
     }
 
     /// Asks every stream to flush, returning the latch that completes once all of them have

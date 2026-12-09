@@ -1,3 +1,4 @@
+mod bandwidth;
 pub(crate) mod batching;
 
 use std::collections::HashMap;
@@ -13,8 +14,10 @@ use std::time::Duration;
 use std::time::Instant;
 use std::time::UNIX_EPOCH;
 
+pub use bandwidth::StreamBandwidthSnapshot;
+pub(crate) use bandwidth::V1StreamMetrics;
 use batching::for_each_record;
-use batching::points_len;
+pub use batching::points_len;
 use conjure_object::BearerToken;
 use conjure_object::ResourceIdentifier;
 use nominal_api::tonic::io::nominal::scout::api::proto::array_points::ArrayType;
@@ -219,6 +222,7 @@ pub struct NominalDatasetStreamBuilder {
     file_fallback: Option<PathBuf>,
     listeners: Vec<Arc<dyn crate::listener::NominalStreamListener>>,
     opts: NominalStreamOpts,
+    tls_config: Option<rustls::ClientConfig>,
 }
 
 impl Debug for NominalDatasetStreamBuilder {
@@ -228,6 +232,7 @@ impl Debug for NominalDatasetStreamBuilder {
             .field("stream_to_file", &self.stream_to_file)
             .field("file_fallback", &self.file_fallback)
             .field("listeners", &self.listeners.len())
+            .field("tls_config", &self.tls_config.is_some())
             .finish()
     }
 }
@@ -251,6 +256,7 @@ impl NominalDatasetStreamBuilder {
             file_fallback: self.file_fallback,
             listeners: self.listeners,
             opts: self.opts,
+            tls_config: self.tls_config,
         }
     }
 
@@ -282,6 +288,18 @@ impl NominalDatasetStreamBuilder {
 
     pub fn with_options(mut self, opts: NominalStreamOpts) -> Self {
         self.opts = opts;
+        self
+    }
+
+    /// TLS configuration for the connection to Core, replacing the default rustls configuration
+    /// with the platform certificate verifier (for example, to trust a private CA or present a
+    /// client certificate).
+    ///
+    /// Only the [`StreamTransport::V2Grpc`] transport supports this; [`Self::try_build`] rejects
+    /// it for [`StreamTransport::V1Http`], whose HTTP client builds its own TLS configuration.
+    /// Any ALPN protocols on `tls_config` are replaced with `h2`.
+    pub fn with_tls_config(mut self, tls_config: rustls::ClientConfig) -> Self {
+        self.tls_config = Some(tls_config);
         self
     }
 
@@ -341,31 +359,47 @@ impl NominalDatasetStreamBuilder {
             return self.try_build_v2();
         }
 
+        if self.tls_config.is_some() {
+            return Err(StreamBuildError::Invalid(
+                "with_tls_config is only supported with the v2-grpc transport",
+            ));
+        }
+
         if self.opts.request_dispatcher_tasks == 0 {
             return Err(StreamBuildError::Invalid(
                 "request_dispatcher_tasks must be greater than zero",
             ));
         }
 
-        let core_consumer = self.core_consumer()?;
+        let metrics = V1StreamMetrics::new();
+        let core_consumer = self
+            .core_consumer()?
+            .map(|core| core.with_stream_metrics(Arc::clone(&metrics)));
         let fallback_consumer = self.fallback_consumer()?;
         let file_consumer = self.file_consumer()?;
+        let with_fallback = |primary, fallback| {
+            RequestConsumerWithFallback::new(primary, fallback)
+                .with_stream_metrics(Arc::clone(&metrics))
+        };
 
         Ok(match (core_consumer, file_consumer, fallback_consumer) {
             (None, None, _) | (Some(_), Some(_), Some(_)) => {
                 unreachable!("target combination was validated")
             }
-            (Some(core), None, None) => self.into_stream(core),
+            (Some(core), None, None) => self.into_stream(core, metrics),
             (Some(core), None, Some(fallback)) => {
-                self.into_stream(RequestConsumerWithFallback::new(core, fallback))
+                let consumer = with_fallback(core, fallback);
+                self.into_stream(consumer, metrics)
             }
-            (None, Some(file), None) => self.into_stream(file),
+            (None, Some(file), None) => self.into_stream(file, metrics),
             (None, Some(file), Some(fallback)) => {
                 // todo: should this even be supported?
-                self.into_stream(RequestConsumerWithFallback::new(file, fallback))
+                let consumer = RequestConsumerWithFallback::new(file, fallback)
+                    .with_stream_metrics(Arc::clone(&metrics));
+                self.into_stream(consumer, metrics)
             }
             (Some(core), Some(file), None) => {
-                self.into_stream(DualWriteRequestConsumer::new(core, file))
+                self.into_stream(DualWriteRequestConsumer::new(core, file), metrics)
             }
         })
     }
@@ -410,6 +444,7 @@ impl NominalDatasetStreamBuilder {
             self.opts.max_request_delay,
             listener,
             fallback,
+            self.tls_config,
         )
         .map_err(StreamBuildError::Client)?;
 
@@ -468,11 +503,15 @@ impl NominalDatasetStreamBuilder {
             .transpose()
     }
 
-    fn into_stream<C: WriteRequestConsumer + 'static>(self, consumer: C) -> NominalDatasetStream {
+    fn into_stream<C: WriteRequestConsumer + 'static>(
+        self,
+        consumer: C,
+        metrics: Arc<V1StreamMetrics>,
+    ) -> NominalDatasetStream {
         let mut listeners = self.listeners;
         listeners.push(Arc::new(LoggingListener));
         let listening_consumer = ListeningWriteRequestConsumer::new(consumer, listeners);
-        NominalDatasetStream::new_with_consumer(listening_consumer, self.opts)
+        NominalDatasetStream::new_with_consumer_and_metrics(listening_consumer, self.opts, metrics)
     }
 }
 
@@ -492,6 +531,7 @@ struct V1Backend {
     secondary_buffer: Arc<SeriesBuffer>,
     primary_handle: thread::JoinHandle<()>,
     secondary_handle: thread::JoinHandle<()>,
+    metrics: Arc<V1StreamMetrics>,
 }
 
 impl V1Backend {
@@ -520,6 +560,62 @@ impl V1Backend {
 
             buf.on_notify(callback);
         }
+    }
+
+    /// Locks a buffer that can take `new_count` more points right now, checking capacity under
+    /// the lock so concurrent producers cannot overfill it. When neither can, wakes the
+    /// processor of the buffer flushed longest ago and returns `None`.
+    fn try_lock_with_capacity(&self, new_count: usize) -> Option<SeriesBufferGuard<'_>> {
+        if self.running.load(Ordering::Acquire) {
+            for buffer in [&self.primary_buffer, &self.secondary_buffer] {
+                if buffer.has_capacity(new_count) {
+                    let guard = buffer.lock();
+                    if buffer.has_capacity(new_count) {
+                        return Some(guard);
+                    }
+                }
+            }
+        }
+        if self.primary_buffer < self.secondary_buffer {
+            self.primary_handle.thread().unpark();
+        } else {
+            self.secondary_handle.thread().unpark();
+        }
+        None
+    }
+
+    fn try_enqueue(
+        &self,
+        channel_descriptor: &ChannelDescriptor,
+        new_points: PointsType,
+    ) -> Result<(), PointsType> {
+        let new_count = points_len(&new_points);
+        let Some(mut guard) = self.try_lock_with_capacity(new_count) else {
+            return Err(new_points);
+        };
+        // Counted before the points become visible to the processor, as in `when_capacity`.
+        self.unflushed_points
+            .fetch_add(new_count, Ordering::Release);
+        guard.extend(channel_descriptor, new_points);
+        Ok(())
+    }
+
+    fn try_enqueue_many(&self, entries: &mut Vec<(ChannelDescriptor, PointsType)>) -> bool {
+        let total: usize = entries.iter().map(|(_, points)| points_len(points)).sum();
+        let Some(mut guard) = self.try_lock_with_capacity(total) else {
+            return false;
+        };
+        self.unflushed_points.fetch_add(total, Ordering::Release);
+        for (channel_descriptor, points) in entries.drain(..) {
+            guard.extend(&channel_descriptor, points);
+        }
+        true
+    }
+
+    fn has_capacity(&self, point_count: usize) -> bool {
+        self.running.load(Ordering::Acquire)
+            && (self.primary_buffer.has_capacity(point_count)
+                || self.secondary_buffer.has_capacity(point_count))
     }
 
     fn enqueue_chunk(&self, entries: Vec<(ChannelDescriptor, PointsType)>, new_count: usize) {
@@ -622,6 +718,14 @@ impl NominalDatasetStream {
         consumer: C,
         opts: NominalStreamOpts,
     ) -> Self {
+        Self::new_with_consumer_and_metrics(consumer, opts, V1StreamMetrics::new())
+    }
+
+    fn new_with_consumer_and_metrics<C: WriteRequestConsumer + 'static>(
+        consumer: C,
+        opts: NominalStreamOpts,
+        metrics: Arc<V1StreamMetrics>,
+    ) -> Self {
         assert!(
             opts.max_points_per_record > 0,
             "max_points_per_record must be greater than zero"
@@ -695,6 +799,7 @@ impl NominalDatasetStream {
                     let unflushed_points = Arc::clone(&unflushed_points);
                     let rx = request_rx.clone();
                     let consumer = consumer.clone();
+                    let metrics = Arc::clone(&metrics);
                     #[cfg(feature = "instrument")]
                     let disp_ns = Arc::clone(&dispatcher_ns);
                     move || {
@@ -704,6 +809,7 @@ impl NominalDatasetStream {
                             unflushed_points,
                             rx,
                             consumer,
+                            metrics,
                             #[cfg(feature = "instrument")]
                             disp_ns,
                         );
@@ -721,6 +827,7 @@ impl NominalDatasetStream {
                 secondary_buffer,
                 primary_handle,
                 secondary_handle,
+                metrics,
             }),
             #[cfg(feature = "instrument")]
             batch_processor_ns,
@@ -775,6 +882,15 @@ impl NominalDatasetStream {
         match &self.backend {
             StreamBackend::V1(_) => None,
             StreamBackend::V2(v2) => Some(v2.metrics_snapshot()),
+        }
+    }
+
+    /// Returns a point-in-time view of points delivered and bytes sent, on either transport.
+    /// See [`StreamBandwidthSnapshot`] for what each transport counts.
+    pub fn bandwidth_snapshot(&self) -> StreamBandwidthSnapshot {
+        match &self.backend {
+            StreamBackend::V1(v1) => v1.metrics.snapshot(),
+            StreamBackend::V2(v2) => StreamBandwidthSnapshot::from_v2(&v2.metrics_snapshot()),
         }
     }
 
@@ -887,6 +1003,51 @@ impl NominalDatasetStream {
                 }
             }
             StreamBackend::V2(v2) => v2.enqueue_many(entries),
+        }
+    }
+
+    /// Non-blocking [`Self::enqueue`]: returns the points back instead of waiting when the
+    /// stream cannot take them right now, so the caller can retry, drop, or divert them.
+    ///
+    /// On v1 the points are refused when neither buffer has room; on v2 when the target
+    /// stream's byte budget is full. Either way the stream is woken to flush (on v2 a refusal
+    /// also counts as backpressure for stall spilling to the file fallback). v2 reports and
+    /// drops invalid points as [`Self::enqueue`] does and returns `Ok(())` for them, so they are
+    /// never retried.
+    pub fn try_enqueue(
+        &self,
+        channel_descriptor: &ChannelDescriptor,
+        new_points: impl IntoPoints,
+    ) -> Result<(), PointsType> {
+        match &self.backend {
+            StreamBackend::V1(v1) => v1.try_enqueue(channel_descriptor, new_points.into_points()),
+            StreamBackend::V2(v2) => v2.try_enqueue(channel_descriptor, new_points),
+        }
+    }
+
+    /// Non-blocking, all-or-nothing [`Self::enqueue_many`].
+    ///
+    /// Returns `true` once every entry was taken, leaving `entries` empty with its capacity
+    /// intact for reuse. Returns `false`, leaving `entries` untouched, when the whole batch
+    /// cannot be admitted right now: on v1 when no single buffer has room for all its points
+    /// (an empty buffer admits any batch), on v2 when any target stream's byte budget is full.
+    /// On v2, invalid entries in an admitted batch are reported and dropped as
+    /// [`Self::enqueue`] does.
+    pub fn try_enqueue_many(&self, entries: &mut Vec<(ChannelDescriptor, PointsType)>) -> bool {
+        match &self.backend {
+            StreamBackend::V1(v1) => v1.try_enqueue_many(entries),
+            StreamBackend::V2(v2) => v2.try_enqueue_many(entries),
+        }
+    }
+
+    /// Whether a batch of `point_count` points would currently be admitted without blocking.
+    ///
+    /// A hint: concurrent producers may take the room first. On v2 the batch's size is
+    /// estimated per point, and every stream's byte budget must have room for it.
+    pub fn has_capacity(&self, point_count: usize) -> bool {
+        match &self.backend {
+            StreamBackend::V1(v1) => v1.has_capacity(point_count),
+            StreamBackend::V2(v2) => v2.has_capacity(point_count),
         }
     }
 }
@@ -1379,6 +1540,7 @@ fn request_dispatcher<C: WriteRequestConsumer + 'static>(
     unflushed_points: Arc<AtomicUsize>,
     request_rx: crossbeam_channel::Receiver<(WriteRequestNominal, usize)>,
     consumer: Arc<C>,
+    metrics: Arc<V1StreamMetrics>,
     #[cfg(feature = "instrument")] disp_ns: Arc<AtomicU64>,
 ) {
     let mut total_request_time = 0;
@@ -1395,6 +1557,7 @@ fn request_dispatcher<C: WriteRequestConsumer + 'static>(
                     }
                     Err(e) => {
                         error!("Failed to send request: {e:?}");
+                        metrics.record_points_failed(point_count);
                     }
                 }
                 #[cfg(feature = "instrument")]

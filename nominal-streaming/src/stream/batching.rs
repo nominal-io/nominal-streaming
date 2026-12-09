@@ -3,6 +3,7 @@ use super::IntoPoints;
 use super::Points;
 use super::PointsType;
 use super::Series;
+use super::WriteRequestNominal;
 
 /// Split detached data without holding the buffer lock; sending applies queue backpressure.
 pub(super) fn for_each_record(
@@ -83,7 +84,8 @@ fn for_each_points_chunk(
     }
 }
 
-pub(crate) fn points_len(points_type: &PointsType) -> usize {
+/// The number of points in `points_type`; an array batch without an array type has none.
+pub fn points_len(points_type: &PointsType) -> usize {
     match points_type {
         PointsType::DoublePoints(points) => points.points.len(),
         PointsType::StringPoints(points) => points.points.len(),
@@ -96,6 +98,16 @@ pub(crate) fn points_len(points_type: &PointsType) -> usize {
         },
         PointsType::StructPoints(points) => points.points.len(),
     }
+}
+
+/// The number of points across every series of `request`.
+pub(crate) fn request_points_len(request: &WriteRequestNominal) -> usize {
+    request
+        .series
+        .iter()
+        .filter_map(|series| series.points.as_ref()?.points_type.as_ref())
+        .map(points_len)
+        .sum()
 }
 
 #[cfg(test)]

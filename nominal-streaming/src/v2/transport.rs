@@ -8,6 +8,8 @@
 use std::convert::Infallible;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
@@ -19,6 +21,8 @@ use http::uri::Parts;
 use http::uri::PathAndQuery;
 use http::uri::Scheme;
 use http::Uri;
+use http_body::Frame;
+use http_body::SizeHint;
 use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::client::legacy::connect::HttpConnector;
 use nominal_api::tonic::nominal::channel_writer::v2::DeclareSchemas;
@@ -36,6 +40,7 @@ use rustls_platform_verifier::BuilderVerifierExt;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
+use tonic::body::Body;
 use tonic::client::Grpc;
 use tonic::codec::Codec;
 use tonic::codec::CompressionEncoding;
@@ -136,21 +141,27 @@ fn http_connect_uri(origin: &Uri) -> Result<Uri, String> {
 
 /// Builds a lazily connecting HTTP/2 tonic [`Channel`] to `origin`.
 ///
-/// HTTPS origins use rustls with the platform certificate verifier and `h2` ALPN; HTTP origins
-/// use cleartext HTTP/2 with prior knowledge (for local development and tests).
+/// HTTPS origins use rustls with `tls_config`, or the platform certificate verifier when it is
+/// `None`, and `h2` ALPN; HTTP origins use cleartext HTTP/2 with prior knowledge (for local
+/// development and tests).
 pub(crate) fn build_tonic_channel(
     origin: Uri,
     connect_timeout: Duration,
+    tls_config: Option<rustls::ClientConfig>,
 ) -> Result<Channel, String> {
-    // hyper-rustls requires an empty ALPN list here and sets it to `h2` in `enable_http2`.
-    let tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|e| format!("failed to configure TLS protocol versions: {e}"))?
-    .with_platform_verifier()
-    .map_err(|e| format!("failed to configure platform TLS verifier: {e}"))?
-    .with_no_client_auth();
+    let mut tls_config = match tls_config {
+        Some(tls_config) => tls_config,
+        None => rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("failed to configure TLS protocol versions: {e}"))?
+        .with_platform_verifier()
+        .map_err(|e| format!("failed to configure platform TLS verifier: {e}"))?
+        .with_no_client_auth(),
+    };
+    // hyper-rustls panics on a preset ALPN list and sets it to `h2` in `enable_http2`.
+    tls_config.alpn_protocols.clear();
 
     let mut http_connector = HttpConnector::new();
     http_connector.set_nodelay(true);
@@ -176,6 +187,72 @@ pub(crate) fn build_tonic_channel(
         .http2_keep_alive_interval(HTTP2_KEEP_ALIVE_INTERVAL)
         .keep_alive_timeout(HTTP2_KEEP_ALIVE_TIMEOUT)
         .connect_with_connector_lazy(connector))
+}
+
+/// A [`Channel`] that counts the request body bytes it hands to HTTP/2.
+///
+/// tonic encodes and compresses each gRPC message into the request body before the channel
+/// sees it, so the counted bytes are exactly the HTTP/2 DATA payload: the 5-byte gRPC message
+/// prefix plus the (compressed) message, for every message including replays.
+#[derive(Clone, Debug)]
+pub(crate) struct WireCountingChannel {
+    inner: Channel,
+    wire_bytes: Arc<AtomicU64>,
+}
+
+impl WireCountingChannel {
+    pub(crate) fn new(inner: Channel, wire_bytes: Arc<AtomicU64>) -> Self {
+        Self { inner, wire_bytes }
+    }
+}
+
+impl Service<http::Request<Body>> for WireCountingChannel {
+    type Response = <Channel as Service<http::Request<Body>>>::Response;
+    type Error = <Channel as Service<http::Request<Body>>>::Error;
+    type Future = <Channel as Service<http::Request<Body>>>::Future;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: http::Request<Body>) -> Self::Future {
+        let wire_bytes = Arc::clone(&self.wire_bytes);
+        self.inner
+            .call(request.map(|inner| Body::new(CountingBody { inner, wire_bytes })))
+    }
+}
+
+/// A request body that adds the length of every data frame it yields to `wire_bytes`.
+struct CountingBody {
+    inner: Body,
+    wire_bytes: Arc<AtomicU64>,
+}
+
+impl http_body::Body for CountingBody {
+    type Data = Bytes;
+    type Error = Status;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let polled = Pin::new(&mut self.inner).poll_frame(cx);
+        if let Poll::Ready(Some(Ok(frame))) = &polled {
+            if let Some(data) = frame.data_ref() {
+                self.wire_bytes
+                    .fetch_add(data.len() as u64, Ordering::Relaxed);
+            }
+        }
+        polled
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
 }
 
 const WRITE_STREAM_SERVICE: &str = "nominal.channel_writer.v2.NominalChannelWriterService";
@@ -333,7 +410,7 @@ impl Interceptor for CallMetadata {
 /// Cheap to clone: the channel is a shared handle and the metadata values are small.
 #[derive(Clone, Debug)]
 pub(crate) struct GrpcWriteStreamClient {
-    grpc: Grpc<InterceptedService<Channel, CallMetadata>>,
+    grpc: Grpc<InterceptedService<WireCountingChannel, CallMetadata>>,
 }
 
 impl GrpcWriteStreamClient {
@@ -342,6 +419,7 @@ impl GrpcWriteStreamClient {
         token: &BearerToken,
         agent: &ProductAgent,
         compression: V2Compression,
+        wire_bytes: Arc<AtomicU64>,
     ) -> Result<Self, String> {
         let mut authorization = MetadataValue::try_from(format!("Bearer {}", token.as_str()))
             .map_err(|_| "bearer token is not a valid gRPC metadata value".to_string())?;
@@ -364,6 +442,7 @@ impl GrpcWriteStreamClient {
             user_agent,
             ai_agent,
         };
+        let channel = WireCountingChannel::new(channel, wire_bytes);
         let grpc = Grpc::new(InterceptedService::new(channel, metadata));
         let grpc = match compression {
             V2Compression::None => grpc,
@@ -646,6 +725,24 @@ mod tests {
         assert!(grpc_origin_from_api_url("ftp://api.gov.nominal.io/api").is_err());
         assert!(grpc_origin_from_api_url("file:///tmp/api").is_err());
         assert!(grpc_origin_from_api_url("unix:/var/run/nominal.sock").is_err());
+    }
+
+    #[tokio::test]
+    async fn custom_tls_config_with_preset_alpn_builds_a_channel() {
+        let mut tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
+        tls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        build_tonic_channel(
+            origin("https://api.gov.nominal.io/api"),
+            Duration::from_secs(1),
+            Some(tls_config),
+        )
+        .expect("a custom TLS config builds a lazy channel");
     }
 
     #[test]

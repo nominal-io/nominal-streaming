@@ -234,6 +234,7 @@ pub mod prelude {
     #[expect(deprecated)]
     pub use crate::stream::NominalDatasourceStream;
     pub use crate::stream::NominalStreamOpts;
+    pub use crate::stream::StreamBandwidthSnapshot;
     pub use crate::stream::StreamBuildError;
     pub use crate::types::AuthProvider;
     pub use crate::types::ChannelDescriptor;

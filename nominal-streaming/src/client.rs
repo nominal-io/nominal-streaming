@@ -310,7 +310,20 @@ pub fn encode_request(
     api_key: &BearerToken,
     data_source_rid: &ResourceIdentifier,
 ) -> std::io::Result<WriteRequest<'static>> {
-    let mut request = compressed_protobuf_request(compress(write_request_bytes)?, api_key);
+    Ok(compressed_write_request(
+        compress(write_request_bytes)?,
+        api_key,
+        data_source_rid,
+    ))
+}
+
+/// The `writeNominalBatches` request for an already [`compress`]ed `WriteRequestNominal`.
+pub(crate) fn compressed_write_request(
+    compressed: Vec<u8>,
+    api_key: &BearerToken,
+    data_source_rid: &ResourceIdentifier,
+) -> WriteRequest<'static> {
+    let mut request = compressed_protobuf_request(compressed, api_key);
     let mut path = conjure_http::private::UriBuilder::new();
     path.push_literal("/storage/writer/v1/nominal");
 
@@ -326,7 +339,7 @@ pub fn encode_request(
             "writeNominalBatches",
             "/storage/writer/v1/nominal/{dataSourceRid}",
         ));
-    Ok(request)
+    request
 }
 
 const COLUMNAR_PATH: &str = "/storage/writer/v1/nominal-columnar";

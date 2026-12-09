@@ -320,3 +320,69 @@ fn oversized_enqueue_does_not_wait_for_consumer() {
         "oversized input waited for downstream consumption"
     );
 }
+
+#[test]
+fn try_enqueue_refuses_without_blocking_once_buffers_are_full() {
+    let (consumer, release_tx, _entered_rx) = controlled_consumer();
+    let stream = NominalDatasetStream::new_with_consumer(
+        consumer.clone(),
+        NominalStreamOpts::default()
+            .with_max_points_per_record(10)
+            .with_max_buffered_requests(1)
+            .with_request_dispatcher_tasks(1)
+            .with_max_request_delay(Duration::from_millis(5)),
+    );
+    let channel = ChannelDescriptor::new("saturated");
+    let batch = |start: usize| -> Vec<DoublePoint> {
+        (start..start + 10)
+            .map(|value| DoublePoint {
+                timestamp: None,
+                value: value as f64,
+            })
+            .collect()
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+
+    // The gated consumer holds one request, the queue a second, and each processor one it cannot
+    // send; after that both buffers fill and stay full until the consumer is released.
+    let mut accepted = 0;
+    loop {
+        match stream.try_enqueue(&channel, batch(accepted)) {
+            Ok(()) => accepted += 10,
+            Err(points) => {
+                assert_eq!(points_len(&points), 10, "refused points are handed back");
+                // Processors flush every 5 ms, so a buffer still full after 50 ms is stuck.
+                thread::sleep(Duration::from_millis(50));
+                if !stream.has_capacity(10) {
+                    break;
+                }
+            }
+        }
+        assert!(Instant::now() < deadline, "buffers never filled");
+    }
+
+    let started = Instant::now();
+    let refused = stream
+        .try_enqueue(&channel, batch(accepted))
+        .expect_err("full buffers must refuse");
+    assert_eq!(points_len(&refused), 10);
+    let mut entries = vec![(channel.clone(), batch(accepted).into_points())];
+    let untouched = entries.clone();
+    assert!(!stream.try_enqueue_many(&mut entries));
+    assert_eq!(entries, untouched, "a refused batch is left untouched");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "refusals must not wait for the consumer"
+    );
+
+    drop(release_tx);
+    while !stream.try_enqueue_many(&mut entries) {
+        assert!(Instant::now() < deadline, "buffers never drained");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(entries.is_empty() && entries.capacity() >= 1);
+    accepted += 10;
+
+    stream.flush();
+    assert_delivered_points(&consumer.requests.lock(), 10, accepted);
+}

@@ -1617,6 +1617,7 @@ dependencies = [
  "crossbeam-channel",
  "futures",
  "http",
+ "http-body",
  "hyper-rustls",
  "hyper-util",
  "nominal-api",

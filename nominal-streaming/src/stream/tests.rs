@@ -249,3 +249,228 @@ impl WriteRequestConsumer for DiscardingConsumer {
         Ok(())
     }
 }
+
+#[test]
+fn try_enqueue_many_admits_an_oversized_batch_into_an_empty_buffer() {
+    let stream = NominalDatasetStream::new_with_consumer(
+        DiscardingConsumer,
+        NominalStreamOpts::default().with_max_points_per_record(10),
+    );
+    assert!(
+        stream.has_capacity(1_000),
+        "an empty buffer admits any batch"
+    );
+    let mut entries = Vec::with_capacity(4);
+    entries.push((
+        ChannelDescriptor::new("large"),
+        vec![DoublePoint::default(); 25].into_points(),
+    ));
+    entries.push((
+        ChannelDescriptor::new("small"),
+        vec![DoublePoint::default(); 5].into_points(),
+    ));
+    assert!(stream.try_enqueue_many(&mut entries));
+    assert!(entries.is_empty());
+    assert_eq!(
+        entries.capacity(),
+        4,
+        "the caller's allocation is kept for reuse"
+    );
+    assert!(stream.flush_with_timeout(Duration::from_secs(5)));
+}
+
+#[test]
+fn with_tls_config_is_rejected_on_the_v1_transport() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(rustls::RootCertStore::empty())
+    .with_no_client_auth();
+    let result = core_builder(&runtime)
+        .with_tls_config(tls_config)
+        .try_build();
+    assert!(
+        matches!(result, Err(StreamBuildError::Invalid(message)) if message.contains("v2-grpc")),
+        "custom TLS must not be silently ignored on v1"
+    );
+}
+
+#[derive(Debug)]
+struct FailingConsumer;
+
+impl WriteRequestConsumer for FailingConsumer {
+    fn consume(&self, _request: &WriteRequestNominal) -> crate::consumer::ConsumerResult<()> {
+        Err(crate::consumer::ConsumerError::RequestError(
+            "unavailable".to_string(),
+        ))
+    }
+}
+
+#[test]
+fn bandwidth_snapshot_counts_points_a_custom_consumer_failed() {
+    let stream = NominalDatasetStream::new_with_consumer(
+        FailingConsumer,
+        NominalStreamOpts::default().with_max_request_delay(Duration::from_millis(5)),
+    );
+    stream.enqueue(
+        &ChannelDescriptor::new("lost"),
+        vec![DoublePoint::default(); 7],
+    );
+    stream.flush();
+
+    let snapshot = stream.bandwidth_snapshot();
+    assert_eq!(snapshot.transport, StreamTransport::V1Http);
+    assert_eq!(snapshot.points_failed, 7);
+    assert_eq!(
+        (
+            snapshot.points_sent,
+            snapshot.points_acked,
+            snapshot.points_spilled_to_fallback,
+            snapshot.wire_bytes_sent,
+        ),
+        (0, 0, 0, 0),
+        "only the Core consumer counts sends"
+    );
+}
+
+/// A minimal HTTP/1.1 server that answers every request with `204 No Content` and records the
+/// `Content-Length` of each request body.
+fn start_recording_http_server() -> (String, Arc<Mutex<Vec<usize>>>) {
+    use std::io::BufRead;
+    use std::io::BufReader;
+    use std::io::Read;
+    use std::io::Write;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/api", listener.local_addr().unwrap());
+    let body_lengths = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&body_lengths);
+    thread::spawn(move || {
+        for connection in listener.incoming() {
+            let Ok(connection) = connection else { return };
+            let recorded = Arc::clone(&recorded);
+            thread::spawn(move || {
+                let mut writer = connection.try_clone().unwrap();
+                let mut reader = BufReader::new(connection);
+                loop {
+                    let mut content_length = 0;
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let header = line.trim_end();
+                        if header.is_empty() {
+                            break;
+                        }
+                        if let Some((name, value)) = header.split_once(':') {
+                            if name.eq_ignore_ascii_case("content-length") {
+                                content_length = value.trim().parse().unwrap();
+                            }
+                        }
+                    }
+                    let mut body = vec![0; content_length];
+                    if reader.read_exact(&mut body).is_err() {
+                        return;
+                    }
+                    recorded.lock().push(content_length);
+                    if writer
+                        .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (url, body_lengths)
+}
+
+#[test]
+fn core_stream_reports_exact_request_body_bytes_and_acks() {
+    let (url, body_lengths) = start_recording_http_server();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let stream = core_builder(&runtime)
+        .with_options(
+            NominalStreamOpts::default()
+                .with_base_api_url(url)
+                .with_max_points_per_record(400),
+        )
+        .try_build()
+        .unwrap();
+    for start in (0..1_000).step_by(100) {
+        let points: Vec<DoublePoint> = (start..start + 100)
+            .map(|i| DoublePoint {
+                timestamp: Some(Duration::from_millis(1_700_000_000_000 + i).into_timestamp()),
+                value: 1.0,
+            })
+            .collect();
+        stream.enqueue(&ChannelDescriptor::new("constant"), points);
+    }
+    stream.flush();
+
+    let snapshot = stream.bandwidth_snapshot();
+    let body_lengths = body_lengths.lock().clone();
+    assert_eq!(snapshot.points_sent, 1_000);
+    assert_eq!(snapshot.points_acked, 1_000);
+    assert_eq!(
+        (snapshot.points_spilled_to_fallback, snapshot.points_failed),
+        (0, 0)
+    );
+    assert_eq!(snapshot.requests_or_chunks_sent, body_lengths.len() as u64);
+    assert_eq!(
+        snapshot.wire_bytes_sent,
+        body_lengths.iter().sum::<usize>() as u64,
+        "wire bytes are the request bodies the server received"
+    );
+    assert!(
+        snapshot.compression_ratio().unwrap() > 1.0,
+        "constant values compress: {snapshot:?}"
+    );
+}
+
+#[rstest::rstest]
+#[case::with_fallback(true)]
+#[case::without_fallback(false)]
+fn core_failures_count_as_spilled_or_failed(#[case] with_fallback: bool) {
+    // Nothing listens on a port that was just released, so every request fails to connect.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let mut builder = core_builder(&runtime).with_options(
+        NominalStreamOpts::default().with_base_api_url(format!("http://127.0.0.1:{port}/api")),
+    );
+    if with_fallback {
+        builder = builder.with_file_fallback(directory.path().join("fallback.avro"));
+    }
+    let stream = builder.try_build().unwrap();
+    // The Avro fallback requires timestamps.
+    let points: Vec<DoublePoint> = (0..5)
+        .map(|i| DoublePoint {
+            timestamp: Some(Duration::from_secs(1_700_000_000 + i).into_timestamp()),
+            value: i as f64,
+        })
+        .collect();
+    stream.enqueue(&ChannelDescriptor::new("undeliverable"), points);
+    stream.flush();
+
+    let snapshot = stream.bandwidth_snapshot();
+    assert_eq!(
+        snapshot.points_sent, 5,
+        "the Core consumer attempted the request"
+    );
+    assert!(snapshot.wire_bytes_sent > 0);
+    assert_eq!(snapshot.points_acked, 0);
+    let (spilled, failed) = if with_fallback { (5, 0) } else { (0, 5) };
+    assert_eq!(snapshot.points_spilled_to_fallback, spilled);
+    assert_eq!(snapshot.points_failed, failed);
+}

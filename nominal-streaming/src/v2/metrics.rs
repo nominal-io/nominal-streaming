@@ -76,6 +76,8 @@ pub(crate) struct V2StreamMetrics {
     points_head_dropped: AtomicU64,
     points_dropped_on_close: AtomicU64,
     bytes_sent: AtomicU64,
+    /// Shared with the transport, which counts HTTP/2 DATA bytes as they are sent.
+    wire_bytes_sent: Arc<AtomicU64>,
     bytes_acked: AtomicU64,
     chunks_sent: AtomicU64,
     chunks_acked: AtomicU64,
@@ -101,6 +103,7 @@ impl V2StreamMetrics {
             points_head_dropped: AtomicU64::new(0),
             points_dropped_on_close: AtomicU64::new(0),
             bytes_sent: AtomicU64::new(0),
+            wire_bytes_sent: Arc::new(AtomicU64::new(0)),
             bytes_acked: AtomicU64::new(0),
             chunks_sent: AtomicU64::new(0),
             chunks_acked: AtomicU64::new(0),
@@ -114,6 +117,11 @@ impl V2StreamMetrics {
             started_at: Instant::now(),
             latencies: Mutex::new(LatencyRing::new()),
         })
+    }
+
+    /// The counter the transport adds request body bytes to as they go on the wire.
+    pub(crate) fn wire_bytes_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.wire_bytes_sent)
     }
 
     pub(crate) fn record_chunk_sent(&self, points: usize, bytes: usize) {
@@ -211,6 +219,7 @@ impl V2StreamMetrics {
             points_head_dropped,
             points_dropped_on_close,
             bytes_sent: self.bytes_sent.load(Ordering::Relaxed),
+            wire_bytes_sent: self.wire_bytes_sent.load(Ordering::Relaxed),
             bytes_acked: self.bytes_acked.load(Ordering::Relaxed),
             chunks_sent: self.chunks_sent.load(Ordering::Relaxed),
             chunks_acked: self.chunks_acked.load(Ordering::Relaxed),
@@ -255,7 +264,13 @@ pub struct V2StreamMetricsSnapshot {
     pub points_head_dropped: u64,
     /// Points still outstanding when `close_timeout` expired, and that were not spilled.
     pub points_dropped_on_close: u64,
+    /// Uncompressed protobuf bytes of the `WriteChunk` messages sent, including replays.
     pub bytes_sent: u64,
+    /// Request body bytes handed to HTTP/2 as DATA frames, after gRPC compression: the 5-byte
+    /// gRPC message prefix plus the (compressed) `WriteStreamRequest` for every chunk and
+    /// schema declaration, including replays. Excludes HTTP/2 frame headers, HPACK headers, and
+    /// TLS overhead.
+    pub wire_bytes_sent: u64,
     pub bytes_acked: u64,
     pub chunks_sent: u64,
     pub chunks_acked: u64,

@@ -31,6 +31,8 @@ use crate::client::WriteRequest;
 use crate::client::{self};
 use crate::listener::NominalStreamListener;
 use crate::metrics::RequestMetrics;
+use crate::stream::batching::request_points_len;
+use crate::stream::V1StreamMetrics;
 use crate::types::AuthProvider;
 
 #[derive(Debug, thiserror::Error)]
@@ -87,6 +89,7 @@ pub struct NominalCoreConsumer<A: AuthProvider> {
     auth_provider: A,
     data_source_rid: ResourceIdentifier,
     metrics: RequestMetrics,
+    stream_metrics: Option<Arc<V1StreamMetrics>>,
 }
 
 impl<A: AuthProvider> NominalCoreConsumer<A> {
@@ -102,7 +105,14 @@ impl<A: AuthProvider> NominalCoreConsumer<A> {
             auth_provider,
             data_source_rid,
             metrics: RequestMetrics::default(),
+            stream_metrics: None,
         }
+    }
+
+    /// Records sent, accepted, and byte counts into the stream's bandwidth metrics.
+    pub(crate) fn with_stream_metrics(mut self, stream_metrics: Arc<V1StreamMetrics>) -> Self {
+        self.stream_metrics = Some(stream_metrics);
+        self
     }
 
     /// Piggyback completed request metrics on later data requests to the same dataset.
@@ -124,16 +134,17 @@ impl<A: AuthProvider> NominalCoreConsumer<A> {
         self
     }
 
+    /// Encodes and compresses `request`, also returning its encoded and compressed sizes.
     fn encode(
         &self,
         request: &WriteRequestNominal,
         token: &BearerToken,
-    ) -> ConsumerResult<WriteRequest<'static>> {
-        Ok(client::encode_request(
-            &request.encode_to_vec(),
-            token,
-            &self.data_source_rid,
-        )?)
+    ) -> ConsumerResult<(WriteRequest<'static>, usize, usize)> {
+        let encoded = request.encode_to_vec();
+        let compressed = client::compress(&encoded)?;
+        let compressed_len = compressed.len();
+        let request = client::compressed_write_request(compressed, token, &self.data_source_rid);
+        Ok((request, encoded.len(), compressed_len))
     }
 
     fn send(&self, request: WriteRequest<'static>) -> ConsumerResult<()> {
@@ -158,11 +169,18 @@ impl<T: AuthProvider + 'static> WriteRequestConsumer for NominalCoreConsumer<T> 
             .auth_provider
             .token()
             .ok_or(ConsumerError::MissingTokenError)?;
+        let points = request_points_len(request);
         let (request, measurement) = self.metrics.prepare(request);
-        let encoded = self.encode(&request, &token)?;
+        let (encoded, uncompressed_bytes, wire_bytes) = self.encode(&request, &token)?;
+        if let Some(stream_metrics) = &self.stream_metrics {
+            stream_metrics.record_request_sent(points, uncompressed_bytes, wire_bytes);
+        }
         let in_flight = measurement.start();
         self.send(encoded)?;
         in_flight.complete();
+        if let Some(stream_metrics) = &self.stream_metrics {
+            stream_metrics.record_points_acked(points);
+        }
         Ok(())
     }
 }
@@ -318,7 +336,7 @@ impl AvroFileConsumer {
     fn append_series(&self, series: &[Series]) -> ConsumerResult<()> {
         let mut records: Vec<Record> = Vec::new();
         for series in series {
-            let (timestamps, values) = points_to_avro(series.points.as_ref());
+            let (timestamps, values) = points_to_avro(series.points.as_ref())?;
 
             let mut record = Record::new(&CORE_AVRO_SCHEMA).expect("Failed to create Avro record");
 
@@ -392,61 +410,67 @@ fn holds_data(path: &std::path::Path) -> std::io::Result<bool> {
     }
 }
 
-fn points_to_avro(points: Option<&Points>) -> (Vec<Value>, Vec<Value>) {
+fn points_to_avro(points: Option<&Points>) -> ConsumerResult<(Vec<Value>, Vec<Value>)> {
     let Some(Points {
         points_type: Some(points),
     }) = points
     else {
-        return (Vec::new(), Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     };
 
+    let ts = |timestamp: Option<Timestamp>| -> ConsumerResult<Value> {
+        timestamp
+            .map(convert_timestamp_to_nanoseconds)
+            .ok_or_else(|| ConsumerError::RequestError("point missing timestamp".to_owned()))
+    };
+
+    let mut timestamps = Vec::new();
+    let mut values = Vec::new();
     match points {
-        PointsType::DoublePoints(DoublePoints { points }) => points
-            .iter()
-            .map(|point| {
-                (
-                    convert_timestamp_to_nanoseconds(point.timestamp.unwrap()),
-                    Value::Union(0, Box::new(Value::Double(point.value))),
-                )
-            })
-            .collect(),
-        PointsType::StringPoints(StringPoints { points }) => points
-            .iter()
-            .map(|point| {
-                (
-                    convert_timestamp_to_nanoseconds(point.timestamp.unwrap()),
-                    Value::Union(1, Box::new(Value::String(point.value.clone()))),
-                )
-            })
-            .collect(),
-        PointsType::IntegerPoints(IntegerPoints { points }) => points
-            .iter()
-            .map(|point| {
-                (
-                    convert_timestamp_to_nanoseconds(point.timestamp.unwrap()),
-                    Value::Union(2, Box::new(Value::Long(point.value))),
-                )
-            })
-            .collect(),
+        PointsType::DoublePoints(DoublePoints { points }) => {
+            timestamps.reserve(points.len());
+            values.reserve(points.len());
+            for point in points {
+                timestamps.push(ts(point.timestamp)?);
+                values.push(Value::Union(0, Box::new(Value::Double(point.value))));
+            }
+        }
+        PointsType::StringPoints(StringPoints { points }) => {
+            timestamps.reserve(points.len());
+            values.reserve(points.len());
+            for point in points {
+                timestamps.push(ts(point.timestamp)?);
+                values.push(Value::Union(
+                    1,
+                    Box::new(Value::String(point.value.clone())),
+                ));
+            }
+        }
+        PointsType::IntegerPoints(IntegerPoints { points }) => {
+            timestamps.reserve(points.len());
+            values.reserve(points.len());
+            for point in points {
+                timestamps.push(ts(point.timestamp)?);
+                values.push(Value::Union(2, Box::new(Value::Long(point.value))));
+            }
+        }
         PointsType::ArrayPoints(ArrayPoints { array_type }) => match array_type {
-            Some(ArrayType::DoubleArrayPoints(points)) => points
-                .points
-                .iter()
-                .map(|point| {
+            Some(ArrayType::DoubleArrayPoints(points)) => {
+                timestamps.reserve(points.points.len());
+                values.reserve(points.points.len());
+                for point in &points.points {
                     let array_values: Vec<Value> =
                         point.value.iter().map(|v| Value::Double(*v)).collect();
                     let record =
                         Value::Record(vec![("items".to_string(), Value::Array(array_values))]);
-                    (
-                        convert_timestamp_to_nanoseconds(point.timestamp.unwrap()),
-                        Value::Union(3, Box::new(record)),
-                    )
-                })
-                .collect(),
-            Some(ArrayType::StringArrayPoints(points)) => points
-                .points
-                .iter()
-                .map(|point| {
+                    timestamps.push(ts(point.timestamp)?);
+                    values.push(Value::Union(3, Box::new(record)));
+                }
+            }
+            Some(ArrayType::StringArrayPoints(points)) => {
+                timestamps.reserve(points.points.len());
+                values.reserve(points.points.len());
+                for point in &points.points {
                     let array_values: Vec<Value> = point
                         .value
                         .iter()
@@ -454,37 +478,34 @@ fn points_to_avro(points: Option<&Points>) -> (Vec<Value>, Vec<Value>) {
                         .collect();
                     let record =
                         Value::Record(vec![("items".to_string(), Value::Array(array_values))]);
-                    (
-                        convert_timestamp_to_nanoseconds(point.timestamp.unwrap()),
-                        Value::Union(4, Box::new(record)),
-                    )
-                })
-                .collect(),
-            None => (Vec::new(), Vec::new()),
+                    timestamps.push(ts(point.timestamp)?);
+                    values.push(Value::Union(4, Box::new(record)));
+                }
+            }
+            None => {}
         },
-        PointsType::StructPoints(StructPoints { points }) => points
-            .iter()
-            .map(|point| {
+        PointsType::StructPoints(StructPoints { points }) => {
+            timestamps.reserve(points.len());
+            values.reserve(points.len());
+            for point in points {
                 let record = Value::Record(vec![(
                     "json".to_string(),
                     Value::String(point.json_string.clone()),
                 )]);
-                (
-                    convert_timestamp_to_nanoseconds(point.timestamp.unwrap()),
-                    Value::Union(5, Box::new(record)),
-                )
-            })
-            .collect(),
-        PointsType::Uint64Points(Uint64Points { points }) => points
-            .iter()
-            .map(|point| {
-                (
-                    convert_timestamp_to_nanoseconds(point.timestamp.unwrap()),
-                    Value::Union(2, Box::new(Value::Long(point.value as i64))),
-                )
-            })
-            .collect(),
+                timestamps.push(ts(point.timestamp)?);
+                values.push(Value::Union(5, Box::new(record)));
+            }
+        }
+        PointsType::Uint64Points(Uint64Points { points }) => {
+            timestamps.reserve(points.len());
+            values.reserve(points.len());
+            for point in points {
+                timestamps.push(ts(point.timestamp)?);
+                values.push(Value::Union(2, Box::new(Value::Long(point.value as i64))));
+            }
+        }
     }
+    Ok((timestamps, values))
 }
 
 fn convert_timestamp_to_nanoseconds(timestamp: Timestamp) -> Value {
@@ -528,6 +549,7 @@ where
 {
     primary: P,
     fallback: F,
+    stream_metrics: Option<Arc<V1StreamMetrics>>,
 }
 
 impl<P, F> RequestConsumerWithFallback<P, F>
@@ -536,7 +558,17 @@ where
     F: WriteRequestConsumer,
 {
     pub fn new(primary: P, fallback: F) -> Self {
-        Self { primary, fallback }
+        Self {
+            primary,
+            fallback,
+            stream_metrics: None,
+        }
+    }
+
+    /// Records points written to the fallback into the stream's bandwidth metrics.
+    pub(crate) fn with_stream_metrics(mut self, stream_metrics: Arc<V1StreamMetrics>) -> Self {
+        self.stream_metrics = Some(stream_metrics);
+        self
     }
 }
 
@@ -606,6 +638,10 @@ where
             // todo: get rid of this once we figure out why the auth handle blocks in connect
             if let ConsumerError::MissingTokenError = e {
                 return Err(ConsumerError::MissingTokenError);
+            }
+            // A failed fallback is counted by the dispatcher that receives the error.
+            if let (Ok(()), Some(stream_metrics)) = (&fallback_result, &self.stream_metrics) {
+                stream_metrics.record_points_spilled(request_points_len(request));
             }
             return fallback_result;
         }

@@ -1190,7 +1190,7 @@ impl StreamOwner {
     fn stall_spill_deadline(&self) -> Option<Instant> {
         if self.ctx.fallback.is_none()
             || self.shutting_down
-            || !self.ctx.budget.has_waiters()
+            || !self.ctx.budget.has_pressure()
             || self.reconnect_at.is_some()
             || self.send_hold_until.is_some()
         {
@@ -1206,13 +1206,14 @@ impl StreamOwner {
         Some(active.last_progress_at + self.stall_spill_threshold())
     }
 
-    /// When a file fallback is configured and a producer is blocked waiting for this stream's
-    /// byte budget while the stream is stalled (backing off, throttled, or silent past the stall
-    /// threshold), spills the oldest queued chunk to disk so upstream producers keep moving.
+    /// When a file fallback is configured and a producer is blocked waiting for (or was turned
+    /// away by a non-blocking enqueue from) this stream's byte budget while the stream is stalled
+    /// (backing off, throttled, or silent past the stall threshold), spills the oldest queued
+    /// chunk to disk so upstream producers keep moving.
     fn spill_pressure_if_stalled(&mut self) {
         if self.ctx.fallback.is_none()
             || self.shutting_down
-            || !self.ctx.budget.has_waiters()
+            || !self.ctx.budget.has_pressure()
             || !self.is_stalled_for_spill()
         {
             return;

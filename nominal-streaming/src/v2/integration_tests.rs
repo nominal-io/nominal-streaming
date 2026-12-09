@@ -25,6 +25,7 @@ use http::Request;
 use http::Response;
 use nominal_api::tonic::google::protobuf::Timestamp;
 use nominal_api::tonic::google::rpc::Status as RpcStatus;
+use nominal_api::tonic::io::nominal::scout::api::proto::DoublePoint;
 use nominal_api::tonic::io::nominal::scout::api::proto::WriteRequestNominal;
 use nominal_api::tonic::nominal::channel_writer::v2::channel_data::Data;
 use nominal_api::tonic::nominal::channel_writer::v2::values::Values as ProtoValues;
@@ -53,14 +54,19 @@ use tonic::Code;
 use tonic::Status;
 
 use crate::listener::NominalStreamListener;
+use crate::stream::points_len;
 use crate::stream::NominalDatasetStream;
 use crate::stream::NominalDatasetStreamBuilder;
 use crate::stream::NominalStreamOpts;
+use crate::stream::StreamBandwidthSnapshot;
 use crate::types::ChannelDescriptor;
+use crate::types::IntoPoints;
+use crate::types::IntoTimestamp;
 use crate::v2::StreamTransport;
 use crate::v2::V2Compression;
 use crate::v2::V2StreamError;
 use crate::v2::V2StreamErrorKind;
+use crate::v2::V2StreamMetricsSnapshot;
 use crate::v2::V2StreamOpts;
 
 /// Fault actions a mock server can inject on a stream open or on incoming chunk requests.
@@ -1439,6 +1445,9 @@ async fn v2_spills_to_file_fallback_once_throttle_retries_are_exhausted() {
     assert_eq!(metrics.points_spilled_to_fallback, 5);
     assert_eq!(metrics.points_rejected, 0);
     assert_eq!(metrics.in_flight_bytes, 0);
+    let bandwidth = stream.bandwidth_snapshot();
+    assert_eq!(bandwidth.points_spilled_to_fallback, 5);
+    assert_eq!(bandwidth.points_failed, 0);
     assert_eq!(
         state.streams_opened.load(Ordering::SeqCst),
         1,
@@ -2349,5 +2358,237 @@ async fn v2_healthy_backpressure_with_fallback_does_not_spill() {
         "healthy backpressure must never create an Avro fallback file"
     );
     assert!(listener.errors().is_empty());
+    server.abort();
+}
+
+fn doubles(start: u64, count: u64) -> Vec<DoublePoint> {
+    (start..start + count)
+        .map(|i| DoublePoint {
+            timestamp: Some(Duration::from_secs(BASE_SECS + i).into_timestamp()),
+            value: i as f64,
+        })
+        .collect()
+}
+
+/// Budget-limited options whose stalled streams reconnect quickly once unblocked.
+fn small_budget_opts(pool_size: usize) -> V2StreamOpts {
+    fast_retry_opts()
+        .with_pool_size(pool_size)
+        .with_max_chunk_bytes(1024)
+        .with_global_byte_budget(1024 * pool_size)
+        .with_liveness_timeout(Duration::from_millis(200))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_try_enqueue_hands_points_back_without_blocking_when_budget_is_full() {
+    let (base_url, state, server) = start_mock_server().await;
+    state.hang_channels.lock().insert("stalled".to_string());
+    let listener = RecordingListener::new();
+    let stream = build_v2_stream(&base_url, small_budget_opts(1), Arc::clone(&listener));
+    let stalled = ChannelDescriptor::new("stalled");
+
+    assert!(stream.has_capacity(1));
+    // An oversized batch is admitted whole into an empty budget and holds it while unacked.
+    stream
+        .try_enqueue(&stalled, doubles(0, 200))
+        .expect("an empty budget admits an oversized batch");
+    assert!(!stream.has_capacity(1));
+
+    let started = Instant::now();
+    let refused = stream
+        .try_enqueue(&stalled, doubles(200, 3))
+        .expect_err("a full budget must refuse");
+    assert_eq!(points_len(&refused), 3, "refused points are handed back");
+    let mut entries = vec![(stalled.clone(), doubles(203, 2).into_points())];
+    let untouched = entries.clone();
+    assert!(!stream.try_enqueue_many(&mut entries));
+    assert_eq!(entries, untouched);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "refusals must not block"
+    );
+
+    // Invalid points are reported and dropped as `enqueue` does, so callers never retry them.
+    assert!(stream
+        .try_enqueue(&ChannelDescriptor::new(""), doubles(0, 4))
+        .is_ok());
+
+    state.hang_channels.lock().clear();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut pending = refused;
+    while let Err(points) = stream.try_enqueue(&stalled, pending) {
+        assert!(Instant::now() < deadline, "budget was never released");
+        pending = points;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    while !stream.try_enqueue_many(&mut entries) {
+        assert!(Instant::now() < deadline, "budget was never released");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    stream.flush_async().await;
+
+    let metrics = stream.v2_metrics().unwrap();
+    assert_eq!(metrics.points_acked, 205);
+    assert_eq!(metrics.points_client_rejected, 4);
+    assert_eq!(metrics.in_flight_bytes, 0);
+    let bandwidth = stream.bandwidth_snapshot();
+    assert_eq!(bandwidth.points_acked, 205);
+    assert_eq!(bandwidth.points_failed, 4);
+    drop(stream);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_try_enqueue_many_rolls_back_every_stream_when_one_is_full() {
+    let (base_url, state, server) = start_mock_server().await;
+    state.hang_channels.lock().insert("stalled".to_string());
+    let listener = RecordingListener::new();
+    let stream = build_v2_stream(&base_url, small_budget_opts(2), Arc::clone(&listener));
+    let stalled = ChannelDescriptor::new("stalled");
+    let healthy = ChannelDescriptor::new("healthy");
+
+    // Each schema is pinned to the least-loaded stream, so the two land on different streams.
+    stream.try_enqueue(&stalled, doubles(0, 200)).unwrap();
+    stream.try_enqueue(&healthy, doubles(0, 1)).unwrap();
+    wait_until("the healthy point to be acked", || {
+        stream.v2_metrics().unwrap().points_acked == 1
+            && state.chunks_received.load(Ordering::SeqCst) >= 2
+    })
+    .await;
+    let in_flight_bytes = stream.v2_metrics().unwrap().in_flight_bytes;
+    assert!(stream.has_capacity(0));
+    assert!(
+        !stream.has_capacity(1),
+        "has_capacity requires room on every stream"
+    );
+
+    let mut entries = Vec::with_capacity(8);
+    entries.push((healthy.clone(), doubles(1, 5).into_points()));
+    entries.push((stalled.clone(), doubles(200, 5).into_points()));
+    let untouched = entries.clone();
+    assert!(!stream.try_enqueue_many(&mut entries));
+    assert_eq!(entries, untouched, "a refused batch is left untouched");
+    assert_eq!(
+        stream.v2_metrics().unwrap().in_flight_bytes,
+        in_flight_bytes,
+        "the healthy stream's reservation must be released"
+    );
+
+    state.hang_channels.lock().clear();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !stream.try_enqueue_many(&mut entries) {
+        assert!(Instant::now() < deadline, "budget was never released");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(entries.is_empty());
+    assert_eq!(
+        entries.capacity(),
+        8,
+        "the caller's allocation is kept for reuse"
+    );
+    stream.flush_async().await;
+
+    let metrics = stream.v2_metrics().unwrap();
+    assert_eq!(metrics.points_acked, 211);
+    assert_eq!(
+        state.recorded_doubles_for("healthy"),
+        vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0],
+        "the rolled-back entry is delivered exactly once"
+    );
+    assert!(listener.errors().is_empty());
+    drop(stream);
+    server.abort();
+}
+
+/// Streams 2,000 constant points with `compression` and returns the metrics and bandwidth views.
+async fn stream_constant_points(
+    compression: V2Compression,
+) -> (V2StreamMetricsSnapshot, StreamBandwidthSnapshot) {
+    let (base_url, _state, server) = start_mock_server().await;
+    let stream = build_v2_stream(
+        &base_url,
+        V2StreamOpts::default()
+            .with_pool_size(1)
+            .with_compression(compression),
+        RecordingListener::new(),
+    );
+    let points: Vec<DoublePoint> = (0..2_000)
+        .map(|i| DoublePoint {
+            timestamp: Some(Duration::from_millis(1_700_000_000_000 + i).into_timestamp()),
+            value: 1.0,
+        })
+        .collect();
+    stream.enqueue(&ChannelDescriptor::new("constant"), points);
+    stream.flush_async().await;
+    let snapshots = (stream.v2_metrics().unwrap(), stream.bandwidth_snapshot());
+    drop(stream);
+    server.abort();
+    snapshots
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_wire_bytes_count_compressed_request_bodies() {
+    let (plain, plain_bandwidth) = stream_constant_points(V2Compression::None).await;
+    let (zstd, zstd_bandwidth) = stream_constant_points(V2Compression::Zstd).await;
+
+    for metrics in [&plain, &zstd] {
+        assert_eq!(metrics.points_acked, 2_000);
+        assert!(metrics.bytes_sent > 0 && metrics.wire_bytes_sent > 0);
+    }
+    // Uncompressed, every chunk reaches the wire with its gRPC prefix, plus the declarations.
+    assert!(plain.wire_bytes_sent >= plain.bytes_sent + 5 * plain.chunks_sent);
+    assert!(
+        zstd.wire_bytes_sent < plain.wire_bytes_sent,
+        "zstd {} must beat uncompressed {}",
+        zstd.wire_bytes_sent,
+        plain.wire_bytes_sent
+    );
+
+    for (metrics, bandwidth) in [(&plain, &plain_bandwidth), (&zstd, &zstd_bandwidth)] {
+        assert_eq!(bandwidth.transport, StreamTransport::V2Grpc);
+        assert_eq!(bandwidth.points_sent, metrics.points_sent);
+        assert_eq!(bandwidth.points_acked, metrics.points_acked);
+        assert_eq!(bandwidth.points_failed, metrics.points_rejected);
+        assert_eq!(bandwidth.uncompressed_bytes_sent, metrics.bytes_sent);
+        assert_eq!(bandwidth.wire_bytes_sent, metrics.wire_bytes_sent);
+        assert_eq!(bandwidth.requests_or_chunks_sent, metrics.chunks_sent);
+    }
+    assert!(zstd_bandwidth.compression_ratio().unwrap() > 1.0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_streams_through_a_custom_tls_config() {
+    let (base_url, state, server) = start_mock_server().await;
+    let mut tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(rustls::RootCertStore::empty())
+    .with_no_client_auth();
+    // A preset ALPN list must not trip hyper-rustls, which insists on setting it itself.
+    tls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
+
+    let stream = NominalDatasetStreamBuilder::new()
+        .stream_to_core(
+            test_token(),
+            test_dataset_rid(),
+            tokio::runtime::Handle::current(),
+        )
+        .with_options(
+            NominalStreamOpts::default()
+                .with_base_api_url(&base_url)
+                .with_max_request_delay(Duration::from_millis(20))
+                .with_transport(StreamTransport::V2Grpc)
+                .with_v2_opts(V2StreamOpts::default().with_pool_size(1)),
+        )
+        .with_tls_config(tls_config)
+        .try_build()
+        .expect("a custom TLS config builds");
+    stream.enqueue(&ChannelDescriptor::new("tls"), doubles(0, 3));
+    stream.flush_async().await;
+    assert_eq!(stream.v2_metrics().unwrap().points_acked, 3);
+    drop(stream);
+    assert_eq!(state.recorded_doubles_for("tls"), vec![0.0, 1.0, 2.0]);
     server.abort();
 }
