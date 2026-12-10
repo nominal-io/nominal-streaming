@@ -1,4 +1,4 @@
-//! Schema identity, least-loaded stream pinning, per-stream schema budgets, and permanent
+//! Schema identity, fill-first stream pinning, per-stream schema budgets, and permanent
 //! refusal of schemas the server rejected.
 
 use std::collections::BTreeMap;
@@ -10,7 +10,6 @@ use nominal_api::tonic::nominal::channel_writer::v2::Schema;
 use parking_lot::RwLock;
 use prost::Message;
 
-use super::config::MAX_SCHEMAS_PER_STREAM;
 use super::config::MAX_SCHEMA_BYTES_PER_STREAM;
 use crate::types::ChannelDescriptor;
 
@@ -67,19 +66,20 @@ struct RegistryInner {
     by_id: HashMap<u32, RegisteredSchema>,
     stream_counts: Vec<usize>,
     stream_bytes: Vec<usize>,
+    max_schemas_per_stream: usize,
     next_schema_id: u32,
 }
 
 impl RegistryInner {
-    /// The stream with the fewest schemas that can still admit one of `encoded` bytes, breaking
-    /// ties by the lowest index.
-    fn least_loaded_stream(&self, encoded: usize) -> Option<usize> {
-        (0..self.stream_counts.len())
-            .filter(|&i| {
-                self.stream_counts[i] < MAX_SCHEMAS_PER_STREAM
-                    && self.stream_bytes[i] + encoded <= MAX_SCHEMA_BYTES_PER_STREAM
-            })
-            .min_by_key(|&i| (self.stream_counts[i], i))
+    /// The lowest-index stream that can still admit a schema of `encoded` bytes.
+    ///
+    /// Filling one stream before the next keeps channels first seen together on the same stream,
+    /// so a chunk carries related channels side by side and compresses better.
+    fn first_stream_with_room(&self, encoded: usize) -> Option<usize> {
+        (0..self.stream_counts.len()).find(|&i| {
+            self.stream_counts[i] < self.max_schemas_per_stream
+                && self.stream_bytes[i] + encoded <= MAX_SCHEMA_BYTES_PER_STREAM
+        })
     }
 
     fn lookup(&self, key: &SchemaKey) -> Option<Result<(u32, usize), AdmissionError>> {
@@ -97,7 +97,7 @@ impl RegistryInner {
 }
 
 /// Pool-wide schema registry. Schema ids are unique across the pool; each schema is pinned to
-/// one stream (the least loaded one when it is first seen) and counted against that stream's
+/// one stream (the first with room when it is first seen) and counted against that stream's
 /// schema count and byte budgets.
 #[derive(Debug)]
 pub(crate) struct PoolSchemaRegistry {
@@ -106,9 +106,17 @@ pub(crate) struct PoolSchemaRegistry {
 }
 
 impl PoolSchemaRegistry {
-    /// Panics if `pool_size == 0`.
-    pub(crate) fn new(dataset_rid: String, pool_size: usize) -> Arc<Self> {
+    /// Panics if `pool_size == 0` or `max_schemas_per_stream == 0`.
+    pub(crate) fn new(
+        dataset_rid: String,
+        pool_size: usize,
+        max_schemas_per_stream: usize,
+    ) -> Arc<Self> {
         assert!(pool_size > 0, "pool_size must be greater than zero");
+        assert!(
+            max_schemas_per_stream > 0,
+            "max_schemas_per_stream must be greater than zero"
+        );
         Arc::new(Self {
             dataset_rid,
             inner: RwLock::new(RegistryInner {
@@ -116,6 +124,7 @@ impl PoolSchemaRegistry {
                 by_id: HashMap::new(),
                 stream_counts: vec![0; pool_size],
                 stream_bytes: vec![0; pool_size],
+                max_schemas_per_stream,
                 // 0 is invalid per the proto's `uint32.gt = 0`.
                 next_schema_id: 1,
             }),
@@ -124,8 +133,7 @@ impl PoolSchemaRegistry {
 
     /// Returns `(schema_id, stream_index)`, registering the schema if it is new.
     ///
-    /// A new schema goes to the stream with the fewest registered schemas that can still fit it
-    /// (lowest index on ties) and stays pinned there.
+    /// A new schema goes to the lowest-index stream that can still fit it and stays pinned there.
     pub(crate) fn get_or_register(
         &self,
         descriptor: &ChannelDescriptor,
@@ -162,15 +170,12 @@ impl PoolSchemaRegistry {
         };
         let encoded = proto.encoded_len();
 
-        let Some(stream_index) = inner.least_loaded_stream(encoded) else {
+        let Some(stream_index) = inner.first_stream_with_room(encoded) else {
             let pool_size = inner.stream_counts.len();
-            let message = if inner
-                .stream_counts
-                .iter()
-                .all(|&count| count >= MAX_SCHEMAS_PER_STREAM)
-            {
+            let limit = inner.max_schemas_per_stream;
+            let message = if inner.stream_counts.iter().all(|&count| count >= limit) {
                 format!(
-                    "v2 schema limit of {MAX_SCHEMAS_PER_STREAM} per stream reached on all \
+                    "v2 schema limit of {limit} per stream reached on all \
                      {pool_size} stream(s) while registering channel '{}'",
                     key.channel
                 )
@@ -259,9 +264,14 @@ impl PoolSchemaRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::v2::config::MAX_SCHEMAS_PER_STREAM;
 
     fn registry(pool_size: usize) -> Arc<PoolSchemaRegistry> {
-        PoolSchemaRegistry::new("ri.catalog.main.dataset.test".to_string(), pool_size)
+        registry_with_limit(pool_size, MAX_SCHEMAS_PER_STREAM)
+    }
+
+    fn registry_with_limit(pool_size: usize, limit: usize) -> Arc<PoolSchemaRegistry> {
+        PoolSchemaRegistry::new("ri.catalog.main.dataset.test".to_string(), pool_size, limit)
     }
 
     #[test]
@@ -308,8 +318,8 @@ mod tests {
     }
 
     #[test]
-    fn assigns_least_loaded_stream_then_pins() {
-        let reg = registry(3);
+    fn fills_each_stream_before_the_next_then_pins() {
+        let reg = registry_with_limit(3, 2);
         let streams: Vec<usize> = (0..6)
             .map(|i| {
                 reg.get_or_register(
@@ -320,8 +330,7 @@ mod tests {
                 .1
             })
             .collect();
-        // Fewest schemas first, ties broken by the lowest index.
-        assert_eq!(streams, vec![0, 1, 2, 0, 1, 2]);
+        assert_eq!(streams, vec![0, 0, 1, 1, 2, 2]);
         for (i, stream) in streams.iter().enumerate() {
             let again = reg
                 .get_or_register(

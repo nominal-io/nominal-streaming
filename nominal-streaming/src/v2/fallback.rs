@@ -207,6 +207,8 @@ mod tests {
 
     use nominal_api::tonic::nominal::channel_writer::v2::ChannelType;
 
+    use crate::v2::config::MAX_SCHEMAS_PER_STREAM;
+
     use super::super::budget::ByteBudget;
     use super::super::chunk_builder::build_chunks;
     use super::super::chunk_builder::ColumnarPoints;
@@ -301,7 +303,11 @@ mod tests {
 
     #[test]
     fn converts_all_seven_types_back_to_v1_series() {
-        let registry = PoolSchemaRegistry::new("ri.catalog.main.dataset.test".to_string(), 1);
+        let registry = PoolSchemaRegistry::new(
+            "ri.catalog.main.dataset.test".to_string(),
+            1,
+            MAX_SCHEMAS_PER_STREAM,
+        );
         let mut columns = BTreeMap::new();
         let mut expected = HashMap::new();
         for (desc, channel_type, points) in all_types() {
@@ -338,7 +344,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("fallback.avro");
         let consumer = AvroFileConsumer::new_lazy(&path, None).unwrap();
-        let registry = PoolSchemaRegistry::new("ri.catalog.main.dataset.test".to_string(), 1);
+        let registry = PoolSchemaRegistry::new(
+            "ri.catalog.main.dataset.test".to_string(),
+            1,
+            MAX_SCHEMAS_PER_STREAM,
+        );
         let mut columns = BTreeMap::new();
         for (desc, channel_type, points) in all_types() {
             let (id, _) = registry.get_or_register(&desc, channel_type).unwrap();
@@ -359,7 +369,11 @@ mod tests {
     fn unknown_schema_and_garbage_fail() {
         let dir = tempfile::tempdir().unwrap();
         let consumer = AvroFileConsumer::new_lazy(dir.path().join("f.avro"), None).unwrap();
-        let registry = PoolSchemaRegistry::new("ri.catalog.main.dataset.test".to_string(), 1);
+        let registry = PoolSchemaRegistry::new(
+            "ri.catalog.main.dataset.test".to_string(),
+            1,
+            MAX_SCHEMAS_PER_STREAM,
+        );
         let garbage = Bytes::from_static(&[0xff, 0xff, 0xff]);
         assert!(spill_chunk_to_avro(&consumer, &registry, &garbage).is_err());
 
@@ -376,7 +390,11 @@ mod tests {
 
     #[test]
     fn rejects_timestamp_outside_avro_i64_nanoseconds() {
-        let registry = PoolSchemaRegistry::new("ri.catalog.main.dataset.test".to_string(), 1);
+        let registry = PoolSchemaRegistry::new(
+            "ri.catalog.main.dataset.test".to_string(),
+            1,
+            MAX_SCHEMAS_PER_STREAM,
+        );
         let (id, _) = registry
             .get_or_register(&ChannelDescriptor::new("far_future"), ChannelType::Double)
             .unwrap();

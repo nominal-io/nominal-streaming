@@ -2035,13 +2035,14 @@ async fn v2_stalled_stream_does_not_block_other_streams_in_the_pool() {
         &base_url,
         V2StreamOpts::default()
             .with_pool_size(2)
+            .with_max_schemas_per_stream(1)
             .with_max_in_flight_per_stream(1)
             .with_max_ready_chunks_per_stream(1)
             .with_close_timeout(Duration::from_millis(200)),
         RecordingListener::new(),
     );
 
-    // Schemas go to the least-loaded stream, so `stalled` and `flowing` get their own streams.
+    // One schema per stream, so `stalled` and `flowing` get their own streams.
     for i in 0..5u64 {
         let ts = Duration::from_secs(BASE_SECS + i);
         stream
@@ -2083,6 +2084,7 @@ async fn v2_per_stream_budget_isolates_healthy_streams_when_stalled_stream_is_fu
         &base_url,
         V2StreamOpts::default()
             .with_pool_size(2)
+            .with_max_schemas_per_stream(1)
             .with_max_chunk_bytes(1024)
             .with_global_byte_budget(4096)
             .with_max_in_flight_per_stream(1)
@@ -2094,7 +2096,7 @@ async fn v2_per_stream_budget_isolates_healthy_streams_when_stalled_stream_is_fu
         RecordingListener::new(),
     ));
 
-    // Register both channels so least-loaded pinning puts them on streams 0 and 1.
+    // One schema per stream, so the two channels land on streams 0 and 1.
     stream
         .double_writer(ChannelDescriptor::new("stalled"))
         .push(Duration::from_secs(BASE_SECS), 0.0);
@@ -2443,11 +2445,15 @@ async fn v2_try_enqueue_many_rolls_back_every_stream_when_one_is_full() {
     let (base_url, state, server) = start_mock_server().await;
     state.hang_channels.lock().insert("stalled".to_string());
     let listener = RecordingListener::new();
-    let stream = build_v2_stream(&base_url, small_budget_opts(2), Arc::clone(&listener));
+    let stream = build_v2_stream(
+        &base_url,
+        small_budget_opts(2).with_max_schemas_per_stream(1),
+        Arc::clone(&listener),
+    );
     let stalled = ChannelDescriptor::new("stalled");
     let healthy = ChannelDescriptor::new("healthy");
 
-    // Each schema is pinned to the least-loaded stream, so the two land on different streams.
+    // One schema per stream, so the two land on different streams.
     stream.try_enqueue(&stalled, doubles(0, 200)).unwrap();
     stream.try_enqueue(&healthy, doubles(0, 1)).unwrap();
     wait_until("the healthy point to be acked", || {

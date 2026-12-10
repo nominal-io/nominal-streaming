@@ -110,6 +110,10 @@ pub struct V2StreamOpts {
     /// chunks in that stream's buffer instead of producing many small chunks. Clamped to at
     /// least `1`. Defaults to `4`.
     pub max_ready_chunks_per_stream: usize,
+    /// Most schemas the client declares on one stream before moving on to the next stream.
+    ///
+    /// Must match or stay below the server's per-stream schema limit. Defaults to `1000`.
+    pub max_schemas_per_stream: usize,
 }
 
 /// Default number of unacknowledged messages in flight per stream (`W`).
@@ -129,6 +133,7 @@ impl Default for V2StreamOpts {
             close_timeout: Duration::from_secs(30),
             max_chunk_retries: 5,
             max_ready_chunks_per_stream: 4,
+            max_schemas_per_stream: MAX_SCHEMAS_PER_STREAM,
         }
     }
 }
@@ -191,9 +196,17 @@ impl V2StreamOpts {
         self
     }
 
+    pub fn with_max_schemas_per_stream(mut self, max: usize) -> Self {
+        self.max_schemas_per_stream = max;
+        self
+    }
+
     pub(crate) fn validate(&self) -> Result<(), &'static str> {
         if self.pool_size == 0 {
             return Err("v2 pool_size must be greater than zero");
+        }
+        if self.max_schemas_per_stream == 0 {
+            return Err("v2 max_schemas_per_stream must be greater than zero");
         }
         if self.max_in_flight_per_stream == 0 {
             return Err("v2 max_in_flight_per_stream must be greater than zero");

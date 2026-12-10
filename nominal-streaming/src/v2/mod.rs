@@ -6,8 +6,8 @@
 //!   re-encode or deep-clone a chunk
 //! - Fixed stream pool (`K` streams) sharing one HTTP/2 tonic `Channel` with platform TLS
 //! - Single-owner tokio task per stream (no shared locks between send and receive halves)
-//! - Schema key (`channel + tags + type`, no unit) pinned to the least-loaded stream when first
-//!   seen, enforcing the 1,000-schema / 8 MiB per-stream budget at `push()` / `enqueue()` time
+//! - Schema key (`channel + tags + type`, no unit) pinned to the first stream with room when first
+//!   seen, enforcing the per-stream schema count and 8 MiB budgets at `push()` / `enqueue()` time
 //! - Client-side `buf.validate` pre-validation and prost `encoded_len()` chunk byte capping
 //! - Global in-memory byte budget with blocking backpressure and RAII permit accounting
 //! - Pipelined unacknowledged FIFO, declare-before-use with one-at-a-time isolation of failed
@@ -266,7 +266,11 @@ impl V2Backend {
             opts.compression,
             metrics.wire_bytes_counter(),
         )?;
-        let registry = PoolSchemaRegistry::new(dataset_rid_str.to_string(), opts.pool_size);
+        let registry = PoolSchemaRegistry::new(
+            dataset_rid_str.to_string(),
+            opts.pool_size,
+            opts.max_schemas_per_stream,
+        );
         let completion = CompletionLatch::new(opts.pool_size);
 
         // Split the total memory budget evenly across streams so one stalled stream can never
