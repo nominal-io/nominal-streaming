@@ -300,10 +300,10 @@ pub type WriteRequest<'a> = Request<AsyncRequestBody<'a, BodyWriter>>;
 
 /// Zstd compression level for request bodies.
 ///
-/// Level 1 compresses at speeds comparable to snappy while producing a substantially smaller body
-/// (snappy has no entropy coder), and every byte saved feeds straight into per-request upload
-/// time. Higher levels shrink telemetry payloads little further and cost disproportionate CPU.
-const ZSTD_LEVEL: i32 = 1;
+/// On name-sorted series, level 3 is about 11% smaller than level 1 for about 22% more
+/// compression CPU, under 2% of a core at 1.1M points per second. Every byte saved feeds straight
+/// into per-request upload time.
+const ZSTD_LEVEL: i32 = 3;
 
 pub fn encode_request(
     write_request_bytes: &[u8],

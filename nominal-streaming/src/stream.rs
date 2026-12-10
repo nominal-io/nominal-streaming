@@ -1450,7 +1450,9 @@ impl SeriesBuffer {
 
 /// Converts taken points into protobuf series.
 fn into_series(points: HashMap<ChannelDescriptor, PointsType>) -> Vec<Series> {
-    points
+    let mut by_channel_name: Vec<(ChannelDescriptor, PointsType)> = points.into_iter().collect();
+    by_channel_name.sort_unstable_by(|(a, _), (b, _)| a.name.cmp(&b.name));
+    by_channel_name
         .into_iter()
         .map(|(ChannelDescriptor { name, tags }, points)| {
             let channel = Channel { name };

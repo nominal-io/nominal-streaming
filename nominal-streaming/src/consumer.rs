@@ -29,6 +29,7 @@ use tracing::warn;
 use crate::client::NominalApiClients;
 use crate::client::WriteRequest;
 use crate::client::{self};
+use crate::columnar::to_columnar_request;
 use crate::listener::NominalStreamListener;
 use crate::metrics::RequestMetrics;
 use crate::stream::batching::request_points_len;
@@ -140,10 +141,10 @@ impl<A: AuthProvider> NominalCoreConsumer<A> {
         request: &WriteRequestNominal,
         token: &BearerToken,
     ) -> ConsumerResult<(WriteRequest<'static>, usize, usize)> {
-        let encoded = request.encode_to_vec();
+        let encoded = to_columnar_request(request, &self.data_source_rid).encode_to_vec();
         let compressed = client::compress(&encoded)?;
         let compressed_len = compressed.len();
-        let request = client::compressed_write_request(compressed, token, &self.data_source_rid);
+        let request = client::columnar_request(compressed, token);
         Ok((request, encoded.len(), compressed_len))
     }
 

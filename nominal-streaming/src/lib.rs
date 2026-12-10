@@ -180,6 +180,8 @@ let stream = NominalDatasetStreamBuilder::new()
 
 pub mod ai_agent;
 pub mod client;
+mod columnar;
+mod columnar_v2;
 pub mod consumer;
 pub mod listener;
 pub mod log;
