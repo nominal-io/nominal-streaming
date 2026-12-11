@@ -24,6 +24,7 @@ mod error;
 mod fallback;
 mod metrics;
 mod schema;
+mod status_details;
 mod transport;
 mod validate;
 mod worker;

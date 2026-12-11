@@ -264,10 +264,10 @@ impl PoolSchemaRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::v2::config::MAX_SCHEMAS_PER_STREAM;
+    const SCHEMA_LIMIT: usize = 1_000;
 
     fn registry(pool_size: usize) -> Arc<PoolSchemaRegistry> {
-        registry_with_limit(pool_size, MAX_SCHEMAS_PER_STREAM)
+        registry_with_limit(pool_size, usize::MAX)
     }
 
     fn registry_with_limit(pool_size: usize, limit: usize) -> Arc<PoolSchemaRegistry> {
@@ -347,16 +347,16 @@ mod tests {
 
     #[test]
     fn fills_other_streams_once_one_is_full() {
-        let reg = registry(2);
-        for i in 0..2 * MAX_SCHEMAS_PER_STREAM {
+        let reg = registry_with_limit(2, SCHEMA_LIMIT);
+        for i in 0..2 * SCHEMA_LIMIT {
             reg.get_or_register(
                 &ChannelDescriptor::new(format!("c{i}")),
                 ChannelType::Double,
             )
             .unwrap();
         }
-        assert_eq!(reg.schema_count_for_stream(0), MAX_SCHEMAS_PER_STREAM);
-        assert_eq!(reg.schema_count_for_stream(1), MAX_SCHEMAS_PER_STREAM);
+        assert_eq!(reg.schema_count_for_stream(0), SCHEMA_LIMIT);
+        assert_eq!(reg.schema_count_for_stream(1), SCHEMA_LIMIT);
         assert!(matches!(
             reg.get_or_register(&ChannelDescriptor::new("overflow"), ChannelType::Double),
             Err(AdmissionError::BudgetExceeded(_))
@@ -396,16 +396,16 @@ mod tests {
     }
 
     #[test]
-    fn rejects_1001st_schema() {
-        let reg = registry(1);
-        for i in 0..MAX_SCHEMAS_PER_STREAM {
+    fn rejects_schema_past_the_per_stream_limit() {
+        let reg = registry_with_limit(1, SCHEMA_LIMIT);
+        for i in 0..SCHEMA_LIMIT {
             reg.get_or_register(
                 &ChannelDescriptor::new(format!("c{i}")),
                 ChannelType::Double,
             )
             .unwrap();
         }
-        assert_eq!(reg.schema_count_for_stream(0), MAX_SCHEMAS_PER_STREAM);
+        assert_eq!(reg.schema_count_for_stream(0), SCHEMA_LIMIT);
         let err =
             match reg.get_or_register(&ChannelDescriptor::new("overflow"), ChannelType::Double) {
                 Err(AdmissionError::BudgetExceeded(err)) => err,
@@ -434,7 +434,7 @@ mod tests {
                 Err(AdmissionError::BudgetExceeded(e)) => break e,
                 Err(e) => panic!("unexpected {e:?}"),
             }
-            assert!(registered < MAX_SCHEMAS_PER_STREAM, "byte limit never hit");
+            assert!(registered < SCHEMA_LIMIT, "byte limit never hit");
         };
         assert!(err.contains("byte budget"), "{err}");
         assert!(reg.schema_bytes_for_stream(0) <= MAX_SCHEMA_BYTES_PER_STREAM);

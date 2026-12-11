@@ -62,6 +62,7 @@ use crate::stream::StreamBandwidthSnapshot;
 use crate::types::ChannelDescriptor;
 use crate::types::IntoPoints;
 use crate::types::IntoTimestamp;
+use crate::v2::status_details;
 use crate::v2::StreamTransport;
 use crate::v2::V2Compression;
 use crate::v2::V2StreamError;
@@ -86,6 +87,11 @@ enum MockAction {
     EndOversized,
     /// Return a per-message `Rejected` response and keep the stream open.
     Reject { code: i32, message: String },
+    /// Like [`Self::Reject`], with `google.rpc.Status` details attached.
+    RejectWithDetails {
+        code: Code,
+        details: Vec<nominal_api::tonic::google::protobuf::Any>,
+    },
     /// Hang without responding until the client cancels (triggers liveness timeout).
     Hang,
     /// End the stream with `UNAUTHENTICATED` (simulating mid-stream token expiry).
@@ -317,6 +323,21 @@ impl StreamingService<WriteStreamRequest> for WriteStreamHandler {
                                     // Hold stream open until client cancels / closes.
                                     while inbound.message().await.ok().flatten().is_some() {}
                                     return;
+                                }
+                                MockAction::RejectWithDetails { code, details } => {
+                                    let _ = tx
+                                        .send(Ok(WriteStreamResponse {
+                                            response: Some(WsResponse::Rejected(Rejected {
+                                                sequence_number: msg.sequence_number,
+                                                status: Some(RpcStatus {
+                                                    code: code as i32,
+                                                    message: String::new(),
+                                                    details,
+                                                }),
+                                            })),
+                                        }))
+                                        .await;
+                                    continue;
                                 }
                                 MockAction::Reject { code, message } => {
                                     let _ = tx
@@ -1126,12 +1147,14 @@ async fn v2_handles_type_flapping_and_client_side_validation_without_sending_bad
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn v2_enforces_1000_schema_limit_per_stream_at_push_time() {
+async fn v2_enforces_the_configured_schema_limit_per_stream_at_push_time() {
     let (base_url, state, server) = start_mock_server().await;
     let listener = RecordingListener::new();
     let stream = build_v2_stream(
         &base_url,
-        V2StreamOpts::default().with_pool_size(1),
+        V2StreamOpts::default()
+            .with_pool_size(1)
+            .with_max_schemas_per_stream(1_000),
         Arc::clone(&listener),
     );
 
@@ -1397,6 +1420,126 @@ async fn v2_flush_during_reconnect_backoff_waits_for_replay() {
     drop(stream);
 
     assert_eq!(state.recorded_doubles_for("flush_backoff"), vec![42.0]);
+    server.abort();
+}
+
+/// The terminal status channel-writer sends with `reason` and optional details.
+fn status_with_details(
+    code: Code,
+    details: Vec<nominal_api::tonic::google::protobuf::Any>,
+) -> Status {
+    let rpc = RpcStatus {
+        code: code as i32,
+        message: String::new(),
+        details,
+    };
+    Status::with_details(code, "", prost::Message::encode_to_vec(&rpc).into())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_dataset_access_denied_rejection_fails_at_once_without_retrying() {
+    let (base_url, state, server) = start_mock_server().await;
+    state.push_chunk_actions([MockAction::RejectWithDetails {
+        code: Code::PermissionDenied,
+        details: vec![status_details::error_info("DATASET_ACCESS_DENIED", &[])],
+    }]);
+    let listener = RecordingListener::new();
+    let stream = build_v2_stream(&base_url, fast_retry_opts(), Arc::clone(&listener));
+
+    stream
+        .double_writer(ChannelDescriptor::new("denied"))
+        .push(Duration::from_secs(BASE_SECS), 1.0);
+    stream.flush_async().await;
+
+    let metrics = stream.v2_metrics().unwrap();
+    assert_eq!(metrics.points_acked, 0);
+    assert_eq!(state.chunks_received.load(Ordering::SeqCst), 1);
+    assert!(listener
+        .errors()
+        .iter()
+        .any(|e| e.kind == V2StreamErrorKind::Auth && !e.affected_channels.is_empty()));
+    drop(stream);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_throttled_chunk_waits_the_server_retry_delay() {
+    let (base_url, state, server) = start_mock_server().await;
+    let retry_delay = Duration::from_millis(400);
+    state.push_chunk_actions([MockAction::RejectWithDetails {
+        code: Code::ResourceExhausted,
+        details: vec![
+            status_details::error_info("THROTTLED", &[("limit", "INGEST_BACKPRESSURE")]),
+            status_details::retry_info(retry_delay),
+        ],
+    }]);
+    let stream = build_v2_stream(&base_url, fast_retry_opts(), RecordingListener::new());
+
+    let started = Instant::now();
+    stream
+        .double_writer(ChannelDescriptor::new("throttled"))
+        .push(Duration::from_secs(BASE_SECS), 1.0);
+    stream.flush_async().await;
+
+    assert!(started.elapsed() >= retry_delay, "{:?}", started.elapsed());
+    assert_eq!(stream.v2_metrics().unwrap().points_acked, 1);
+    assert_eq!(state.chunks_received.load(Ordering::SeqCst), 2);
+    drop(stream);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_stream_throttled_at_open_reconnects_after_the_server_retry_delay() {
+    let (base_url, state, server) = start_mock_server().await;
+    let retry_delay = Duration::from_millis(400);
+    state.open_errors.lock().push_back(status_with_details(
+        Code::ResourceExhausted,
+        vec![
+            status_details::error_info("THROTTLED", &[("limit", "SERVER_INFLIGHT")]),
+            status_details::retry_info(retry_delay),
+        ],
+    ));
+    let stream = build_v2_stream(&base_url, fast_retry_opts(), RecordingListener::new());
+
+    let started = Instant::now();
+    stream
+        .double_writer(ChannelDescriptor::new("inflight"))
+        .push(Duration::from_secs(BASE_SECS), 1.0);
+    stream.flush_async().await;
+
+    assert!(started.elapsed() >= retry_delay, "{:?}", started.elapsed());
+    assert_eq!(stream.v2_metrics().unwrap().points_acked, 1);
+    assert_eq!(state.streams_opened.load(Ordering::SeqCst), 2);
+    drop(stream);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_lifetime_expiry_reconnects_without_backoff_even_before_a_chunk_is_accepted() {
+    let (base_url, state, server) = start_mock_server().await;
+    state.open_errors.lock().push_back(status_with_details(
+        Code::ResourceExhausted,
+        vec![status_details::error_info("STREAM_LIFETIME_EXPIRED", &[])],
+    ));
+    let backoff = Duration::from_secs(5);
+    let stream = build_v2_stream(
+        &base_url,
+        V2StreamOpts::default()
+            .with_pool_size(1)
+            .with_initial_reconnect_backoff(backoff)
+            .with_max_reconnect_backoff(backoff),
+        RecordingListener::new(),
+    );
+
+    let started = Instant::now();
+    stream
+        .double_writer(ChannelDescriptor::new("rotated"))
+        .push(Duration::from_secs(BASE_SECS), 1.0);
+    stream.flush_async().await;
+
+    assert!(started.elapsed() < backoff / 2, "{:?}", started.elapsed());
+    assert_eq!(stream.v2_metrics().unwrap().points_acked, 1);
+    drop(stream);
     server.abort();
 }
 

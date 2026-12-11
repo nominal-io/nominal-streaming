@@ -21,8 +21,8 @@ pub struct ChannelPointCount {
 pub enum V2StreamErrorKind {
     /// Client-side `buf.validate` pre-validation rejected the input at `push()`/`enqueue()` time.
     ClientValidation,
-    /// Admitting a new schema key would exceed the 1,000-schema or 8 MiB schema budget of every
-    /// stream in the pool.
+    /// Admitting a new schema key would exceed the configured schema count or the 8 MiB schema
+    /// budget of every stream in the pool.
     SchemaBudgetExceeded,
     /// The server returned a per-message `Rejected` response for a chunk, permanently or after
     /// transient rejections exhausted `max_chunk_retries`.

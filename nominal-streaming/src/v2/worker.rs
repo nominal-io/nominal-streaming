@@ -65,6 +65,8 @@ use super::fallback::spill_chunk_to_avro;
 use super::metrics::PointLoss;
 use super::metrics::V2StreamMetrics;
 use super::schema::PoolSchemaRegistry;
+use super::status_details::ErrorDetails;
+use super::status_details::Reason;
 use super::transport::GrpcWriteStreamClient;
 use super::transport::OutboundBody;
 use super::transport::OutboundMessage;
@@ -738,6 +740,11 @@ impl StreamOwner {
 
     fn handle_rejected(&mut self, rejected: Rejected) {
         let seq = rejected.sequence_number;
+        let details = rejected
+            .status
+            .as_ref()
+            .map(ErrorDetails::from_rpc_status)
+            .unwrap_or_default();
         let (status_code, message) = match rejected.status {
             Some(status) => (Some(status.code), status.message),
             None => (None, String::from("rejected without a status")),
@@ -757,6 +764,12 @@ impl StreamOwner {
             active.unacked.front().map(|entry| &entry.kind),
             Some(InFlightKind::Chunk { .. })
         );
+
+        if details.reason == Some(Reason::DatasetAccessDenied) {
+            self.give_up_on_dataset_access(&message, status_code.unwrap_or_default());
+            self.complete_ready_flushes();
+            return;
+        }
 
         // Auth rejections of a chunk are session failures, not data errors: leave the entry at
         // the head of `unacked` so the teardown replays it and every later chunk in order.
@@ -802,17 +815,21 @@ impl StreamOwner {
                 let transient = code.is_some_and(is_transient_rejection);
                 if transient && chunk.retry_count < self.ctx.opts.max_chunk_retries {
                     chunk.retry_count += 1;
-                    let delay = self.rng.jitter(exponential_delay(
-                        self.ctx.opts.initial_reconnect_backoff,
-                        self.ctx.opts.max_reconnect_backoff,
-                        chunk.retry_count,
-                    ));
+                    let delay = match details.retry_delay {
+                        Some(server_delay) => self.after_server_delay(server_delay),
+                        None => self.rng.jitter(exponential_delay(
+                            self.ctx.opts.initial_reconnect_backoff,
+                            self.ctx.opts.max_reconnect_backoff,
+                            chunk.retry_count,
+                        )),
+                    };
                     warn!(
                         stream_index = self.ctx.stream_index,
                         seq,
                         chunk_id,
                         retry = chunk.retry_count,
                         ?code,
+                        limit = details.limit(),
                         status_message = %message,
                         ?delay,
                         "channel-writer rejected a v2 chunk with a transient status; retrying"
@@ -974,6 +991,36 @@ impl StreamOwner {
         self.teardown(ReconnectPolicy::Backoff);
     }
 
+    /// Resolves every unacknowledged and ready chunk with `outcome`.
+    fn give_up_on_outstanding(&mut self, outcome: Outcome) {
+        for (chunk_id, chunk) in self.take_all_outstanding() {
+            self.queue_resolution(chunk_id, chunk, outcome.clone());
+        }
+    }
+
+    /// The server says this token cannot write to the dataset, or the dataset does not exist.
+    /// Retrying cannot succeed, so every outstanding chunk is resolved at once.
+    fn give_up_on_dataset_access(&mut self, message: &str, status_code: i32) {
+        error!(
+            stream_index = self.ctx.stream_index,
+            status_message = message,
+            "channel-writer denied access to the dataset; giving up on outstanding chunks"
+        );
+        self.give_up_on_outstanding(Outcome::new(
+            V2StreamErrorKind::Auth,
+            PointLoss::ServerRejected,
+            format!("no write access to the dataset: {message}"),
+            Some(status_code),
+        ));
+        self.teardown(ReconnectPolicy::Backoff);
+    }
+
+    /// A server-requested delay plus up to a quarter more, so streams told to wait the same time
+    /// do not all come back at once.
+    fn after_server_delay(&mut self, delay: Duration) -> Duration {
+        delay + self.rng.jitter(delay / 4)
+    }
+
     fn handle_end_of_stream(&mut self) {
         let unacked = self.active.as_ref().map_or(0, |a| a.unacked.len());
         info!(
@@ -995,16 +1042,20 @@ impl StreamOwner {
     /// Applies RFC §6.4 Client Rule 2 and the retry classes to a terminal call status.
     fn handle_stream_error(&mut self, status: Status) {
         let code = status.code();
+        let details = ErrorDetails::from_grpc_status(&status);
         if code == Code::InvalidArgument {
             self.drop_unacked_head(&status, V2StreamErrorKind::StreamValidationHeadDropped);
             self.teardown(ReconnectPolicy::ImmediateIfAccepted);
         } else if says_message_too_large(&status) {
             self.drop_unacked_head(&status, V2StreamErrorKind::OversizedMessageHeadDropped);
             self.teardown(ReconnectPolicy::ImmediateIfAccepted);
+        } else if details.reason == Some(Reason::DatasetAccessDenied) {
+            self.give_up_on_dataset_access(status.message(), code as i32);
         } else if is_auth_code(code) {
             error!(
                 stream_index = self.ctx.stream_index,
                 ?code,
+                reason = ?details.reason,
                 status_message = status.message(),
                 "v2 WriteStream auth failure; reconnecting with backoff"
             );
@@ -1016,7 +1067,7 @@ impl StreamOwner {
                 status_message = status.message(),
                 "channel-writer cannot serve v2 WriteStream; giving up on outstanding chunks"
             );
-            let outcome = Outcome::new(
+            self.give_up_on_outstanding(Outcome::new(
                 V2StreamErrorKind::StreamEnded,
                 PointLoss::ServerRejected,
                 format!(
@@ -1024,11 +1075,38 @@ impl StreamOwner {
                     status.message()
                 ),
                 Some(code as i32),
-            );
-            for (chunk_id, chunk) in self.take_all_outstanding() {
-                self.queue_resolution(chunk_id, chunk, outcome.clone());
-            }
+            ));
             self.teardown(ReconnectPolicy::Backoff);
+        } else if details.reason == Some(Reason::StreamLifetimeExpired) {
+            info!(
+                stream_index = self.ctx.stream_index,
+                "v2 WriteStream reached its maximum lifetime; reconnecting now"
+            );
+            self.teardown(ReconnectPolicy::ImmediateIfAccepted);
+            self.reconnect_at = None;
+        } else if code == Code::ResourceExhausted && details.reason == Some(Reason::Throttled) {
+            warn!(
+                stream_index = self.ctx.stream_index,
+                limit = details.limit(),
+                retry_delay = ?details.retry_delay,
+                status_message = status.message(),
+                "channel-writer throttled the v2 WriteStream; reconnecting after the retry delay"
+            );
+            self.teardown_with_class1_failure(
+                ReconnectPolicy::Backoff,
+                Some(Outcome::new(
+                    V2StreamErrorKind::StreamEnded,
+                    PointLoss::ServerRejected,
+                    format!(
+                        "v2 WriteStream throttled after exhausting retries: {}",
+                        status.message()
+                    ),
+                    Some(code as i32),
+                )),
+            );
+            if let Some(delay) = details.retry_delay {
+                self.reconnect_at = Some(Instant::now() + self.after_server_delay(delay));
+            }
         } else if matches!(code, Code::ResourceExhausted | Code::Unavailable) {
             // Lifetime expiry or server drain (or outage if no chunk was accepted).
             info!(

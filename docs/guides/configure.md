@@ -105,7 +105,7 @@ The transport doesn't change how you [write points](write.md). Leave it at `v1-h
 `v2-grpc` sends on the channel-writer v2 `WriteStream` API:
 
 - The stream has a fixed pool of `K` bidirectional gRPC `WriteStream` calls (4 by default). Nothing connects when the stream is built.
-- Each channel (name, tags and type) is assigned to the least-loaded gRPC stream the first time it is seen, and stays there. Because every stream accepts at most 1,000 schemas, and at most 8 MiB of encoded schemas, `K` streams hold up to `K × 1,000` schemas. A channel that doesn't fit is rejected and reported as `SchemaBudgetExceeded`.
+- Each channel (name, tags and type) is assigned to the first gRPC stream with room the first time it is seen, and stays there. Filling one stream before the next keeps channels seen together in the same chunks, which compress better. A stream holds at most 8 MiB of encoded schemas, plus at most `max_schemas_per_stream` schemas if you set it. A channel that fits on no stream is rejected and reported as `SchemaBudgetExceeded`.
 - A channel's name, tags and type are declared on its stream as a schema before the first chunk that uses it. After that, its points refer to the schema by ID.
 - Points are sent in chunks with timestamps and values stored as columns. Up to `max_in_flight_per_stream` chunks are pipelined per stream, in order.
 - The server answers each chunk. When a call ends, or no answer arrives within `liveness_timeout`, the client reconnects with capped, jittered exponential backoff, declares the needed schemas again and sends the unanswered chunks again, in order. Delivery is therefore at-least-once.
@@ -122,6 +122,7 @@ Set them with `NominalStreamOpts::with_v2_opts(V2StreamOpts::default().with_...)
 | `max_chunk_bytes` / `with_max_chunk_bytes` | 4 MiB (max 48 MiB) | Target encoded size of one chunk |
 | `global_byte_budget` / `with_global_byte_budget` | 64 MiB | Total memory budget for buffered, in-flight and unacknowledged data, split evenly across the `K` streams (`global_byte_budget / K` per stream) so one stalled stream cannot starve healthy sibling streams. At least `max_chunk_bytes`. |
 | `max_ready_chunks_per_stream` / `with_max_ready_chunks_per_stream` | 4 | Built chunks that can wait for a free in-flight slot on one stream |
+| `max_schemas_per_stream` / `with_max_schemas_per_stream` | unlimited (`>= 1`) | Schemas placed on one stream before the next is used. Lower it to spread channels across streams. |
 | `liveness_timeout` / `with_liveness_timeout` | 30 s | How long the oldest unacknowledged chunk can wait before the stream is treated as dead and reconnected |
 | `initial_reconnect_backoff` / `max_reconnect_backoff` (`with_...`) | 100 ms to 10 s, with jitter | Reconnect delay after a transport or auth failure |
 | `close_timeout` / `with_close_timeout` | 30 s | How long closing and `flush` wait for acknowledgments |
@@ -193,7 +194,7 @@ It also reports chunk, byte, reconnect and replay counters. From Python, [turn o
 ### What `v2-grpc` doesn't do yet
 
 - It uses a static bearer token, with no token refresh callback.
-- The pool is fixed at `K` streams: no dynamic growth past `K × 1,000` schemas.
+- The pool is fixed at `K` streams: no dynamic growth past `K × 8 MiB` of schemas.
 - No `stream_to_file`, so no writing every point to a file alongside Nominal.
 - It doesn't act on `WriteStreamResponse.draining`; a server drain is handled when the stream ends with `UNAVAILABLE` or EOF, until `nominal-api-proto` is bumped.
 

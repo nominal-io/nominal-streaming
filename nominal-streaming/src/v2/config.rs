@@ -4,7 +4,6 @@ use std::time::Duration;
 ///
 /// Verified against `scout` HEAD (`nominal_channel_writer.proto`, `SchemaRegistryConfiguration`,
 /// and `apps/channel-writer/.../App.java`).
-pub(crate) const MAX_SCHEMAS_PER_STREAM: usize = 1_000;
 pub(crate) const MAX_SCHEMA_BYTES_PER_STREAM: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_SCHEMAS_PER_DECLARATION: usize = 100;
 pub(crate) const MAX_POINTS_PER_COLUMN: usize = 50_000;
@@ -112,7 +111,8 @@ pub struct V2StreamOpts {
     pub max_ready_chunks_per_stream: usize,
     /// Most schemas the client declares on one stream before moving on to the next stream.
     ///
-    /// Must match or stay below the server's per-stream schema limit. Defaults to `1000`.
+    /// Channel-writer limits a stream's schemas by bytes only, so this just spreads channels
+    /// across streams. Defaults to unlimited.
     pub max_schemas_per_stream: usize,
 }
 
@@ -133,7 +133,7 @@ impl Default for V2StreamOpts {
             close_timeout: Duration::from_secs(30),
             max_chunk_retries: 5,
             max_ready_chunks_per_stream: 4,
-            max_schemas_per_stream: MAX_SCHEMAS_PER_STREAM,
+            max_schemas_per_stream: usize::MAX,
         }
     }
 }
