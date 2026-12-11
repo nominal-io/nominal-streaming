@@ -139,7 +139,7 @@ fn zip_points<V, P>(
         .collect())
 }
 
-fn column_to_points(column: ChannelData) -> Result<PointsType, String> {
+pub(crate) fn column_to_points(column: ChannelData) -> Result<PointsType, String> {
     let Some(channel_data::Data::Points(points)) = column.data else {
         return Err("column has no point data".to_string());
     };

@@ -24,6 +24,11 @@ const CHANNEL_WRITER_REASON_PREFIX: &str = "NOMINAL_CHANNEL_WRITER_ERROR_";
 /// `ErrorInfo.metadata` key naming which limit a `THROTTLED` error hit.
 const LIMIT_METADATA_KEY: &str = "limit";
 
+/// `SCHEMA_LIMIT_EXCEEDED` metadata: the stream's schema byte budget.
+pub(crate) const MAX_SCHEMA_BYTES_METADATA_KEY: &str = "maxSchemaBytes";
+/// `SCHEMA_LIMIT_EXCEEDED` metadata: schema bytes the stream already holds.
+pub(crate) const SCHEMA_BYTES_METADATA_KEY: &str = "schemaBytes";
+
 /// `FieldViolation.reason` suffix for a column whose schema the call has not declared.
 const SCHEMA_NOT_DECLARED_REASON: &str = "SCHEMA_NOT_DECLARED";
 

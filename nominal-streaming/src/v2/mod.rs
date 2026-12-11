@@ -67,6 +67,7 @@ use self::validate::validate_points;
 use self::worker::run_stream_owner;
 use self::worker::StreamControl;
 use self::worker::StreamOwnerContext;
+use self::worker::StreamPeer;
 use crate::client::ProductAgent;
 use crate::consumer::AvroFileConsumer;
 use crate::listener::NominalStreamListener;
@@ -283,20 +284,32 @@ impl V2Backend {
             0
         };
 
-        let mut buffers = Vec::with_capacity(opts.pool_size);
+        let budgets: Vec<Arc<ByteBudget>> = (0..opts.pool_size)
+            .map(|stream_index| {
+                ByteBudget::new(base_budget + usize::from(stream_index < extra_bytes))
+            })
+            .collect();
+        let buffers: Vec<Arc<StreamBuffer>> =
+            (0..opts.pool_size).map(|_| StreamBuffer::new()).collect();
+        let peers: Arc<[StreamPeer]> = buffers
+            .iter()
+            .zip(&budgets)
+            .map(|(buffer, budget)| StreamPeer {
+                buffer: Arc::clone(buffer),
+                budget: Arc::clone(budget),
+            })
+            .collect();
         let mut controls = Vec::with_capacity(opts.pool_size);
-        let mut budgets = Vec::with_capacity(opts.pool_size);
 
         for stream_index in 0..opts.pool_size {
-            let budget = ByteBudget::new(base_budget + usize::from(stream_index < extra_bytes));
-            let buffer = StreamBuffer::new();
             let (control_tx, control_rx) = mpsc::unbounded_channel();
             let ctx = StreamOwnerContext {
                 stream_index,
                 client: client.clone(),
                 registry: Arc::clone(&registry),
-                buffer: Arc::clone(&buffer),
-                budget: Arc::clone(&budget),
+                buffer: Arc::clone(&buffers[stream_index]),
+                budget: Arc::clone(&budgets[stream_index]),
+                peers: Arc::clone(&peers),
                 metrics: Arc::clone(&metrics),
                 listener: Arc::clone(&listener),
                 fallback: fallback.clone(),
@@ -311,9 +324,7 @@ impl V2Backend {
                 let _done = done;
                 run_stream_owner(ctx).await;
             });
-            buffers.push(buffer);
             controls.push(control_tx);
-            budgets.push(budget);
         }
 
         Ok(Self {

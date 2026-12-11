@@ -841,6 +841,45 @@ fn partition_by_index<T>(items: Vec<T>, indexes: &BTreeSet<usize>) -> (Vec<T>, V
     )
 }
 
+/// Encodes `columns` as one chunk carrying `permit`, resized to the chunk's exact size.
+pub(crate) fn chunk_of_columns(
+    columns: Vec<ChannelData>,
+    mut permit: BudgetPermit,
+    retry_count: usize,
+    registry: &PoolSchemaRegistry,
+) -> PreparedChunk {
+    let draft = draft_of(columns);
+    permit.adjust(draft.encoded_bytes);
+    let mut chunk = finish(draft, permit, &|id| registry.get_descriptor(id));
+    chunk.retry_count = retry_count;
+    chunk
+}
+
+/// Splits `chunk` roughly in half, by columns when it has several and by points otherwise.
+/// Gives it back when it holds a single point.
+pub(crate) fn halve_chunk(
+    chunk: PreparedChunk,
+    registry: &PoolSchemaRegistry,
+) -> Result<(PreparedChunk, PreparedChunk), PreparedChunk> {
+    let columns = chunk.schema_ids.len();
+    let carve = if columns > 1 {
+        Carve {
+            columns: (columns / 2..columns).collect(),
+            ..Carve::default()
+        }
+    } else {
+        let points = chunk.point_count;
+        Carve {
+            points: BTreeMap::from([(0, (points / 2..points).collect())]),
+            ..Carve::default()
+        }
+    };
+    match carve_chunk(chunk, &carve, registry) {
+        Ok((Some(first), second)) => Ok((first, second)),
+        Ok((None, whole)) | Err(whole) => Err(whole),
+    }
+}
+
 fn draft_of(channels: Vec<ChannelData>) -> Draft {
     let counts: Vec<(u32, usize)> = channels
         .iter()

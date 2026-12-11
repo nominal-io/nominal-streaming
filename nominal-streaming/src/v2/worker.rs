@@ -36,8 +36,10 @@ use std::time::Duration;
 
 use nominal_api::tonic::nominal::channel_writer::v2::write_stream_response::Response;
 use nominal_api::tonic::nominal::channel_writer::v2::Rejected;
+use nominal_api::tonic::nominal::channel_writer::v2::WriteChunk;
 use nominal_api::tonic::nominal::channel_writer::v2::WriteStreamResponse;
 use prost::bytes::Bytes;
+use prost::Message;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::SendError;
 use tokio::sync::mpsc::OwnedPermit;
@@ -54,6 +56,8 @@ use tracing::warn;
 use super::budget::ByteBudget;
 use super::chunk_builder::build_chunks;
 use super::chunk_builder::carve_chunk;
+use super::chunk_builder::chunk_of_columns;
+use super::chunk_builder::halve_chunk;
 use super::chunk_builder::Carve;
 use super::chunk_builder::ColumnarPoints;
 use super::chunk_builder::PreparedChunk;
@@ -64,15 +68,20 @@ use super::error::notify_listener;
 use super::error::ChannelPointCount;
 use super::error::V2StreamError;
 use super::error::V2StreamErrorKind;
+use super::fallback::column_to_points;
 use super::fallback::spill_chunk_to_avro;
 use super::metrics::PointLoss;
 use super::metrics::V2StreamMetrics;
 use super::schema::PoolSchemaRegistry;
 use super::status_details::ErrorDetails;
 use super::status_details::Reason;
+use super::status_details::ViolationTarget;
+use super::status_details::MAX_SCHEMA_BYTES_METADATA_KEY;
+use super::status_details::SCHEMA_BYTES_METADATA_KEY;
 use super::transport::GrpcWriteStreamClient;
 use super::transport::OutboundBody;
 use super::transport::OutboundMessage;
+use super::transport::ServerLimits;
 use super::transport::WriteStreamCall;
 use super::DoneOnDrop;
 use crate::consumer::AvroFileConsumer;
@@ -94,12 +103,20 @@ pub(crate) enum StreamControl {
 }
 
 /// Everything a stream owner task needs; moved into [`run_stream_owner`].
+/// Where another stream of the pool takes points.
+pub(crate) struct StreamPeer {
+    pub buffer: Arc<StreamBuffer>,
+    pub budget: Arc<ByteBudget>,
+}
+
 pub(crate) struct StreamOwnerContext {
     pub stream_index: usize,
     pub client: GrpcWriteStreamClient,
     pub registry: Arc<PoolSchemaRegistry>,
     pub buffer: Arc<StreamBuffer>,
     pub budget: Arc<ByteBudget>,
+    /// Every stream's buffer and budget, by stream index, for columns whose schema moved.
+    pub peers: Arc<[StreamPeer]>,
     pub metrics: Arc<V2StreamMetrics>,
     pub listener: Arc<dyn NominalStreamListener>,
     pub fallback: Option<AvroFileConsumer>,
@@ -219,6 +236,8 @@ struct ActiveStream {
     accepted_chunk: bool,
     /// Set when the outbound channel's receiver is gone; the response half reports why.
     outbound_closed: bool,
+    /// The limits from the response headers, once applied.
+    limits: Option<ServerLimits>,
 }
 
 impl ActiveStream {
@@ -233,6 +252,7 @@ impl ActiveStream {
             next_seq: 1,
             accepted_chunk: false,
             outbound_closed: false,
+            limits: None,
         }
     }
 }
@@ -334,6 +354,8 @@ struct StreamOwner {
     /// Columns the server throttled, split off their chunk and held until the server's delay
     /// passes while the rest of the stream keeps sending.
     parked_chunks: Vec<(Instant, u64, PreparedChunk)>,
+    /// `max_chunk_bytes`, lowered to what channel-writer accepts.
+    max_chunk_bytes: usize,
     streams_opened: u64,
     rng: XorShift64,
     /// Schemas that are declared one per `DeclareSchemas` after a batch they were in failed.
@@ -353,6 +375,7 @@ struct StreamOwner {
 impl StreamOwner {
     fn new(ctx: StreamOwnerContext) -> Self {
         let next_backoff = ctx.opts.initial_reconnect_backoff;
+        let max_chunk_bytes = ctx.opts.max_chunk_bytes;
         let rng = XorShift64::seeded(ctx.stream_index);
         Self {
             ctx,
@@ -369,6 +392,7 @@ impl StreamOwner {
             reconnect_at: None,
             send_hold_until: None,
             parked_chunks: Vec::new(),
+            max_chunk_bytes,
             streams_opened: 0,
             rng,
             isolate_schemas: HashSet::new(),
@@ -535,6 +559,7 @@ impl StreamOwner {
     /// Sends the next message with a reserved outbound slot: a schema declaration if the front
     /// chunk uses undeclared schemas, otherwise the front chunk itself.
     fn send_next(&mut self, permit: OwnedPermit<OutboundMessage>) {
+        self.hand_over_moved_columns();
         let Some(active) = self.active.as_ref() else {
             return;
         };
@@ -685,6 +710,7 @@ impl StreamOwner {
     }
 
     fn handle_response(&mut self, response: WriteStreamResponse) {
+        self.apply_server_limits();
         match response.response {
             Some(Response::Accepted(accepted)) => self.handle_accepted(accepted.sequence_numbers),
             Some(Response::Rejected(rejected)) => self.handle_rejected(rejected),
@@ -806,6 +832,38 @@ impl StreamOwner {
         match entry.kind {
             InFlightKind::DeclareSchemas { schema_ids } => {
                 active.pending_declaration = false;
+                if details.reason == Some(Reason::SchemaIdInUse) {
+                    let in_use: Vec<u32> = details
+                        .violations
+                        .iter()
+                        .filter_map(|target| match target {
+                            ViolationTarget::DeclaredSchema(index) => schema_ids.get(*index),
+                            ViolationTarget::ChunkChannel(_)
+                            | ViolationTarget::ChunkPoint { .. } => None,
+                        })
+                        .copied()
+                        .collect();
+                    if !in_use.is_empty() {
+                        // Ids are unique across the pool and only this call declares them, so
+                        // an id in use was declared here before: declare only the others.
+                        warn!(
+                            stream_index = self.ctx.stream_index,
+                            seq,
+                            in_use = in_use.len(),
+                            schemas = schema_ids.len(),
+                            "channel-writer already holds some v2 schemas of a declaration; \
+                             declaring the rest"
+                        );
+                        active.declared_schemas.extend(in_use);
+                        self.complete_ready_flushes();
+                        return;
+                    }
+                }
+                if details.reason == Some(Reason::SchemaLimitExceeded) {
+                    self.move_schemas_off_this_stream(&schema_ids, &details);
+                    self.complete_ready_flushes();
+                    return;
+                }
                 warn!(
                     stream_index = self.ctx.stream_index,
                     seq,
@@ -1183,14 +1241,23 @@ impl StreamOwner {
 
     /// Applies RFC §6.4 Client Rule 2 and the retry classes to a terminal call status.
     fn handle_stream_error(&mut self, status: Status) {
+        self.apply_server_limits();
         let code = status.code();
         let details = ErrorDetails::from_grpc_status(&status);
+        let server_follows_contract = self
+            .active
+            .as_ref()
+            .and_then(|active| active.limits)
+            .is_some_and(|limits| limits.is_advertised());
+        let too_large = says_message_too_large(&status)
+            || (server_follows_contract
+                && code == Code::ResourceExhausted
+                && details.reason.is_none());
         if code == Code::InvalidArgument {
             self.drop_unacked_head(&status, V2StreamErrorKind::StreamValidationHeadDropped);
             self.teardown(ReconnectPolicy::ImmediateIfAccepted);
-        } else if says_message_too_large(&status) {
-            self.drop_unacked_head(&status, V2StreamErrorKind::OversizedMessageHeadDropped);
-            self.teardown(ReconnectPolicy::ImmediateIfAccepted);
+        } else if too_large {
+            self.split_oversized_head(&status);
         } else if details.reason == Some(Reason::DatasetAccessDenied) {
             self.give_up_on_dataset_access(status.message(), code as i32);
         } else if is_auth_code(code) {
@@ -1599,22 +1666,295 @@ impl StreamOwner {
         outstanding
     }
 
-    /// Resolves every ready chunk that uses any of `schema_ids`.
+    /// Takes the columns of `schema_ids` out of every queued chunk and resolves them; the rest
+    /// of each chunk stays queued.
     fn resolve_ready_chunks_requiring(&mut self, schema_ids: &[u32], outcome: Outcome) {
         let ready = std::mem::take(&mut self.ready_chunks);
         for (chunk_id, chunk) in ready {
-            if chunk.schema_ids.iter().any(|id| schema_ids.contains(id)) {
-                self.queue_resolution(chunk_id, chunk, outcome.clone());
-            } else {
-                self.ready_chunks.push_back((chunk_id, chunk));
+            if let Some(kept) = self.take_columns_of(chunk_id, chunk, schema_ids, &outcome) {
+                self.ready_chunks.push_back((chunk_id, kept));
             }
         }
         let parked = std::mem::take(&mut self.parked_chunks);
         for (until, chunk_id, chunk) in parked {
-            if chunk.schema_ids.iter().any(|id| schema_ids.contains(id)) {
-                self.queue_resolution(chunk_id, chunk, outcome.clone());
-            } else {
-                self.parked_chunks.push((until, chunk_id, chunk));
+            if let Some(kept) = self.take_columns_of(chunk_id, chunk, schema_ids, &outcome) {
+                self.parked_chunks.push((until, chunk_id, kept));
+            }
+        }
+    }
+
+    /// Resolves the columns of `schema_ids` in `chunk` and returns what is left of it.
+    fn take_columns_of(
+        &mut self,
+        chunk_id: u64,
+        chunk: PreparedChunk,
+        schema_ids: &[u32],
+        outcome: &Outcome,
+    ) -> Option<PreparedChunk> {
+        let columns: BTreeSet<usize> = chunk
+            .schema_ids
+            .iter()
+            .enumerate()
+            .filter(|(_, id)| schema_ids.contains(id))
+            .map(|(index, _)| index)
+            .collect();
+        if columns.is_empty() {
+            return Some(chunk);
+        }
+        let carve = Carve {
+            columns,
+            ..Carve::default()
+        };
+        match carve_chunk(chunk, &carve, &self.ctx.registry) {
+            Ok((kept, taken)) => {
+                self.queue_resolution(chunk_id, taken, outcome.clone());
+                kept
+            }
+            Err(whole) => {
+                self.queue_resolution(chunk_id, whole, outcome.clone());
+                None
+            }
+        }
+    }
+
+    /// Applies the limits channel-writer advertised in the response headers, once per call.
+    fn apply_server_limits(&mut self) {
+        let Some(active) = self.active.as_mut() else {
+            return;
+        };
+        if active.limits.is_some() {
+            return;
+        }
+        let Some(limits) = active.call.server_limits() else {
+            return;
+        };
+        active.limits = Some(limits);
+        if let Some(max_message_bytes) = limits.max_message_bytes {
+            self.max_chunk_bytes = self.max_chunk_bytes.min(max_message_bytes);
+        }
+        if let Some(max_schema_bytes) = limits.max_schema_bytes {
+            self.ctx.registry.lower_schema_byte_budget(max_schema_bytes);
+            let declared_bytes = self
+                .ctx
+                .registry
+                .encoded_bytes_of(active.declared_schemas.iter().copied());
+            let room = max_schema_bytes.saturating_sub(declared_bytes);
+            let declared = active.declared_schemas.clone();
+            self.after_schemas_moved(self.ctx.registry.move_schemas_off_full_stream(
+                self.ctx.stream_index,
+                room,
+                &declared,
+                &[],
+            ));
+        }
+        debug!(
+            stream_index = self.ctx.stream_index,
+            ?limits,
+            max_chunk_bytes = self.max_chunk_bytes,
+            "applied channel-writer v2 limits"
+        );
+    }
+
+    /// Answers `SCHEMA_LIMIT_EXCEEDED`: lowers the schema budget to the server's and moves the
+    /// schemas that do not fit to other streams. The declaration is then sent again without them.
+    fn move_schemas_off_this_stream(&mut self, rejected: &[u32], details: &ErrorDetails) {
+        let metadata_bytes = |key: &str| {
+            details
+                .metadata
+                .get(key)
+                .and_then(|value| value.parse::<usize>().ok())
+        };
+        let max_schema_bytes = metadata_bytes(MAX_SCHEMA_BYTES_METADATA_KEY);
+        let server_schema_bytes = metadata_bytes(SCHEMA_BYTES_METADATA_KEY).unwrap_or(0);
+        if let Some(max_schema_bytes) = max_schema_bytes {
+            self.ctx.registry.lower_schema_byte_budget(max_schema_bytes);
+        }
+        let room = max_schema_bytes.map_or(0, |max| max.saturating_sub(server_schema_bytes));
+        let declared = self
+            .active
+            .as_ref()
+            .map(|active| active.declared_schemas.clone())
+            .unwrap_or_default();
+        let moved = self.ctx.registry.move_schemas_off_full_stream(
+            self.ctx.stream_index,
+            room,
+            &declared,
+            rejected,
+        );
+        warn!(
+            stream_index = self.ctx.stream_index,
+            ?max_schema_bytes,
+            server_schema_bytes,
+            moved = moved.len(),
+            "channel-writer's schema byte budget for this v2 stream is full; moving schemas to \
+             other streams"
+        );
+        self.after_schemas_moved(moved);
+    }
+
+    /// Stops declaring `moved` here. Moved schemas that found no stream are refused; the others'
+    /// queued points go to their new stream as the chunks holding them reach the front.
+    fn after_schemas_moved(&mut self, moved: Vec<u32>) {
+        for schema_id in moved {
+            self.isolate_schemas.remove(&schema_id);
+            self.declaration_retries.remove(&schema_id);
+            if let Some(reason) = self.ctx.registry.is_refused(schema_id) {
+                self.refused_schemas.insert(schema_id);
+                self.resolve_ready_chunks_requiring(
+                    &[schema_id],
+                    Outcome::new(
+                        V2StreamErrorKind::SchemaBudgetExceeded,
+                        PointLoss::ClientRejected,
+                        reason,
+                        None,
+                    ),
+                );
+            }
+        }
+    }
+
+    /// Moves the columns of the front chunk whose schema is now pinned to another stream into
+    /// that stream's buffer.
+    fn hand_over_moved_columns(&mut self) {
+        let Some((_, front)) = self.ready_chunks.front() else {
+            return;
+        };
+        let moved: BTreeSet<usize> = front
+            .schema_ids
+            .iter()
+            .enumerate()
+            .filter(|(_, id)| {
+                self.ctx
+                    .registry
+                    .stream_of(**id)
+                    .is_some_and(|stream| stream != self.ctx.stream_index)
+            })
+            .map(|(index, _)| index)
+            .collect();
+        if moved.is_empty() {
+            return;
+        }
+        let Some((chunk_id, chunk)) = self.ready_chunks.pop_front() else {
+            return;
+        };
+        let carve = Carve {
+            columns: moved,
+            ..Carve::default()
+        };
+        let (kept, taken) = match carve_chunk(chunk, &carve, &self.ctx.registry) {
+            Ok(parts) => parts,
+            Err(whole) => {
+                self.ready_chunks.push_front((chunk_id, whole));
+                return;
+            }
+        };
+        if let Some(kept) = kept {
+            self.ready_chunks.push_front((chunk_id, kept));
+        }
+
+        let retry_count = taken.retry_count;
+        let columns = WriteChunk::decode(taken.encoded_chunk.as_ref())
+            .map(|chunk| chunk.channels)
+            .unwrap_or_default();
+        let mut stranded = Vec::new();
+        let mut handed_over = 0_usize;
+        for column in columns {
+            let schema_id = column.schema_id;
+            let target = self.ctx.registry.stream_of(schema_id);
+            let Some(peer) = target.and_then(|stream| self.ctx.peers.get(stream)) else {
+                stranded.push(column);
+                continue;
+            };
+            let bytes = column.encoded_len();
+            match column_to_points(column.clone()) {
+                Ok(points) => {
+                    let Some(mut permit) = peer.budget.try_acquire(0) else {
+                        stranded.push(column);
+                        continue;
+                    };
+                    permit.adjust(bytes);
+                    peer.buffer
+                        .push(schema_id, points, permit, usize::MAX, self.max_chunk_bytes);
+                    peer.buffer.wake();
+                    handed_over += 1;
+                }
+                Err(_) => stranded.push(column),
+            }
+        }
+        debug!(
+            stream_index = self.ctx.stream_index,
+            chunk_id,
+            handed_over,
+            stranded = stranded.len(),
+            "handed v2 columns to the stream their schema moved to"
+        );
+        if !stranded.is_empty() {
+            let stranded =
+                chunk_of_columns(stranded, taken.permit, retry_count, &self.ctx.registry);
+            self.queue_resolution(
+                chunk_id,
+                stranded,
+                Outcome::new(
+                    V2StreamErrorKind::SchemaBudgetExceeded,
+                    PointLoss::ServerRejected,
+                    "could not move points to the stream their schema moved to",
+                    None,
+                ),
+            );
+        }
+        self.complete_ready_flushes();
+    }
+
+    /// Answers a message too large for the server: splits the head chunk in two and resends both
+    /// halves, and sends smaller chunks from now on. A single point too large is dropped.
+    fn split_oversized_head(&mut self, status: &Status) {
+        let head = self.active.as_mut().and_then(|active| {
+            match active.unacked.front().map(|entry| &entry.kind) {
+                Some(InFlightKind::Chunk { .. }) => active.unacked.pop_front(),
+                _ => None,
+            }
+        });
+        let Some(InFlightEntry {
+            kind: InFlightKind::Chunk { chunk_id, chunk },
+            seq,
+            sent_at,
+        }) = head
+        else {
+            self.drop_unacked_head(status, V2StreamErrorKind::OversizedMessageHeadDropped);
+            self.teardown(ReconnectPolicy::ImmediateIfAccepted);
+            return;
+        };
+        let oversized_bytes = chunk.encoded_bytes;
+        match halve_chunk(chunk, &self.ctx.registry) {
+            Ok((first, second)) => {
+                self.ctx.metrics.dec_in_flight_chunks();
+                self.max_chunk_bytes = self.max_chunk_bytes.min((oversized_bytes / 2).max(1));
+                warn!(
+                    stream_index = self.ctx.stream_index,
+                    seq,
+                    chunk_id,
+                    oversized_bytes,
+                    max_chunk_bytes = self.max_chunk_bytes,
+                    status_message = status.message(),
+                    "channel-writer refused a v2 chunk as too large; resending it in two halves"
+                );
+                self.teardown(ReconnectPolicy::ImmediateIfAccepted);
+                self.ready_chunks.push_front((chunk_id, second));
+                self.ready_chunks.push_front((chunk_id, first));
+            }
+            Err(single_point) => {
+                if let Some(active) = self.active.as_mut() {
+                    active.unacked.push_front(InFlightEntry {
+                        kind: InFlightKind::Chunk {
+                            chunk_id,
+                            chunk: single_point,
+                        },
+                        seq,
+                        sent_at,
+                    });
+                }
+                self.drop_unacked_head(status, V2StreamErrorKind::OversizedMessageHeadDropped);
+                self.teardown(ReconnectPolicy::ImmediateIfAccepted);
             }
         }
     }
@@ -1841,12 +2181,7 @@ impl StreamOwner {
     fn abort_and_spill(&mut self) {
         let mut outstanding = self.take_all_outstanding();
         if let Some((columns, permit)) = self.ctx.buffer.take() {
-            for chunk in build_chunks(
-                columns,
-                permit,
-                &self.ctx.registry,
-                self.ctx.opts.max_chunk_bytes,
-            ) {
+            for chunk in build_chunks(columns, permit, &self.ctx.registry, self.max_chunk_bytes) {
                 outstanding.push((self.next_chunk_id, chunk));
                 self.next_chunk_id += 1;
             }
@@ -1905,7 +2240,7 @@ impl StreamOwner {
                     refused,
                     refused_permit,
                     &self.ctx.registry,
-                    self.ctx.opts.max_chunk_bytes,
+                    self.max_chunk_bytes,
                 ) {
                     let chunk_id = self.next_chunk_id;
                     self.next_chunk_id += 1;
@@ -1923,12 +2258,7 @@ impl StreamOwner {
             }
         }
 
-        let chunks = build_chunks(
-            columns,
-            permit,
-            &self.ctx.registry,
-            self.ctx.opts.max_chunk_bytes,
-        );
+        let chunks = build_chunks(columns, permit, &self.ctx.registry, self.max_chunk_bytes);
         for chunk in chunks {
             let chunk_id = self.next_chunk_id;
             self.next_chunk_id += 1;

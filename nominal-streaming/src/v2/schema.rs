@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use nominal_api::tonic::nominal::channel_writer::v2::ChannelType;
@@ -23,6 +24,23 @@ pub(crate) struct SchemaKey {
 }
 
 impl SchemaKey {
+    fn from_proto(proto: &Schema) -> Self {
+        let tags = (!proto.tags.is_empty()).then(|| {
+            Arc::new(
+                proto
+                    .tags
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            )
+        });
+        Self {
+            channel: proto.channel.clone(),
+            tags,
+            channel_type: ChannelType::try_from(proto.r#type).unwrap_or(ChannelType::Unspecified),
+        }
+    }
+
     pub(crate) fn from_descriptor(desc: &ChannelDescriptor, channel_type: ChannelType) -> Self {
         let tags = desc.tags.as_ref().filter(|t| !t.is_empty()).cloned();
         Self {
@@ -54,7 +72,6 @@ pub(crate) struct SchemaMeta {
 struct RegisteredSchema {
     proto: Schema,
     descriptor: ChannelDescriptor,
-    #[allow(dead_code)]
     stream_index: usize,
     /// Set once the server permanently refuses the declaration; never cleared.
     refused: Option<String>,
@@ -67,6 +84,8 @@ struct RegistryInner {
     stream_counts: Vec<usize>,
     stream_bytes: Vec<usize>,
     max_schemas_per_stream: usize,
+    /// Lowered to what channel-writer advertises.
+    max_schema_bytes_per_stream: usize,
     next_schema_id: u32,
 }
 
@@ -76,9 +95,14 @@ impl RegistryInner {
     /// Filling one stream before the next keeps channels first seen together on the same stream,
     /// so a chunk carries related channels side by side and compresses better.
     fn first_stream_with_room(&self, encoded: usize) -> Option<usize> {
+        self.first_stream_with_room_except(encoded, None)
+    }
+
+    fn first_stream_with_room_except(&self, encoded: usize, full: Option<usize>) -> Option<usize> {
         (0..self.stream_counts.len()).find(|&i| {
-            self.stream_counts[i] < self.max_schemas_per_stream
-                && self.stream_bytes[i] + encoded <= MAX_SCHEMA_BYTES_PER_STREAM
+            Some(i) != full
+                && self.stream_counts[i] < self.max_schemas_per_stream
+                && self.stream_bytes[i] + encoded <= self.max_schema_bytes_per_stream
         })
     }
 
@@ -125,6 +149,7 @@ impl PoolSchemaRegistry {
                 stream_counts: vec![0; pool_size],
                 stream_bytes: vec![0; pool_size],
                 max_schemas_per_stream,
+                max_schema_bytes_per_stream: MAX_SCHEMA_BYTES_PER_STREAM,
                 // 0 is invalid per the proto's `uint32.gt = 0`.
                 next_schema_id: 1,
             }),
@@ -181,9 +206,9 @@ impl PoolSchemaRegistry {
                 )
             } else {
                 format!(
-                    "v2 schema byte budget of {MAX_SCHEMA_BYTES_PER_STREAM} bytes per stream \
-                     exceeded on all {pool_size} stream(s) while registering channel '{}'",
-                    key.channel
+                    "v2 schema byte budget of {} bytes per stream exceeded on all {pool_size} \
+                     stream(s) while registering channel '{}'",
+                    inner.max_schema_bytes_per_stream, key.channel
                 )
             };
             return Err(AdmissionError::BudgetExceeded(message));
@@ -239,6 +264,103 @@ impl PoolSchemaRegistry {
         if let Some(schema) = self.inner.write().by_id.get_mut(&schema_id) {
             schema.refused.get_or_insert_with(|| reason.into());
         }
+    }
+
+    /// Total encoded size of the registered schemas among `schema_ids`.
+    pub(crate) fn encoded_bytes_of(&self, schema_ids: impl IntoIterator<Item = u32>) -> usize {
+        let inner = self.inner.read();
+        schema_ids
+            .into_iter()
+            .filter_map(|id| inner.by_id.get(&id))
+            .map(|schema| schema.proto.encoded_len())
+            .sum()
+    }
+
+    /// The stream `schema_id` is pinned to.
+    pub(crate) fn stream_of(&self, schema_id: u32) -> Option<usize> {
+        self.inner
+            .read()
+            .by_id
+            .get(&schema_id)
+            .map(|s| s.stream_index)
+    }
+
+    /// Lowers the schema byte budget of every stream to what channel-writer advertises. Never
+    /// raises it.
+    pub(crate) fn lower_schema_byte_budget(&self, max_bytes: usize) {
+        let mut inner = self.inner.write();
+        inner.max_schema_bytes_per_stream = inner.max_schema_bytes_per_stream.min(max_bytes);
+    }
+
+    /// Moves schemas off `stream_index` until the ones it has not declared yet fit in
+    /// `room_bytes`, and returns the moved schemas' ids.
+    ///
+    /// Schemas in `declared` stay, since the server already holds them. The rest stay in id
+    /// order while they fit. At least one of `must_move` leaves, so a server that counts schema
+    /// bytes differently cannot reject the same declaration forever. A moved schema keeps its id
+    /// and goes to the first other stream with room; with none left, it is refused.
+    pub(crate) fn move_schemas_off_full_stream(
+        &self,
+        stream_index: usize,
+        room_bytes: usize,
+        declared: &HashSet<u32>,
+        must_move: &[u32],
+    ) -> Vec<u32> {
+        let mut inner = self.inner.write();
+        let mut undeclared: Vec<(u32, usize)> = inner
+            .by_id
+            .iter()
+            .filter(|(id, schema)| {
+                schema.stream_index == stream_index
+                    && schema.refused.is_none()
+                    && !declared.contains(id)
+            })
+            .map(|(id, schema)| (*id, schema.proto.encoded_len()))
+            .collect();
+        undeclared.sort_unstable();
+
+        let mut used = 0_usize;
+        let mut moving: Vec<(u32, usize)> = Vec::new();
+        for (schema_id, bytes) in undeclared {
+            if moving.is_empty() && used + bytes <= room_bytes {
+                used += bytes;
+            } else {
+                moving.push((schema_id, bytes));
+            }
+        }
+        if moving.is_empty() {
+            if let Some(&last) = must_move.iter().max() {
+                if let Some(schema) = inner.by_id.get(&last) {
+                    if schema.stream_index == stream_index && !declared.contains(&last) {
+                        moving.push((last, schema.proto.encoded_len()));
+                    }
+                }
+            }
+        }
+
+        for &(schema_id, bytes) in &moving {
+            inner.stream_counts[stream_index] -= 1;
+            inner.stream_bytes[stream_index] -= bytes;
+            let target = inner.first_stream_with_room_except(bytes, Some(stream_index));
+            let Some(schema) = inner.by_id.get_mut(&schema_id) else {
+                continue;
+            };
+            match target {
+                Some(target) => schema.stream_index = target,
+                None => {
+                    schema.refused.get_or_insert_with(|| {
+                        "no stream has room left in its schema byte budget".to_string()
+                    });
+                }
+            }
+            let key = SchemaKey::from_proto(&schema.proto);
+            if let Some(target) = target {
+                inner.stream_counts[target] += 1;
+                inner.stream_bytes[target] += bytes;
+                inner.by_key.insert(key, (schema_id, target));
+            }
+        }
+        moving.into_iter().map(|(schema_id, _)| schema_id).collect()
     }
 
     /// The reason `schema_id` was refused, if it was.
@@ -439,5 +561,70 @@ mod tests {
         assert!(err.contains("byte budget"), "{err}");
         assert!(reg.schema_bytes_for_stream(0) <= MAX_SCHEMA_BYTES_PER_STREAM);
         assert_eq!(reg.schema_count_for_stream(0), registered);
+    }
+
+    #[test]
+    fn schemas_past_the_room_move_to_the_next_stream_and_keep_their_ids() {
+        let reg = registry(2);
+        let ids: Vec<u32> = (0..4)
+            .map(|i| {
+                let desc = ChannelDescriptor::new(format!("c{i}"));
+                reg.get_or_register(&desc, ChannelType::Double).unwrap().0
+            })
+            .collect();
+        let one_schema = reg.encoded_bytes_of([ids[0]]);
+        let declared = HashSet::from([ids[0]]);
+
+        let moved = reg.move_schemas_off_full_stream(0, one_schema, &declared, &[]);
+
+        assert_eq!(moved, vec![ids[2], ids[3]]);
+        assert_eq!(reg.stream_of(ids[1]), Some(0));
+        assert_eq!(reg.stream_of(ids[3]), Some(1));
+        assert_eq!(
+            reg.get_or_register(&ChannelDescriptor::new("c3"), ChannelType::Double),
+            Ok((ids[3], 1))
+        );
+        assert_eq!(reg.schema_count_for_stream(0), 2);
+        assert_eq!(reg.schema_count_for_stream(1), 2);
+    }
+
+    #[test]
+    fn a_rejected_declaration_always_moves_a_schema() {
+        let reg = registry(2);
+        let (id, _) = reg
+            .get_or_register(&ChannelDescriptor::new("c"), ChannelType::Double)
+            .unwrap();
+
+        let moved = reg.move_schemas_off_full_stream(0, usize::MAX, &HashSet::new(), &[id]);
+
+        assert_eq!(moved, vec![id]);
+        assert_eq!(reg.stream_of(id), Some(1));
+    }
+
+    #[test]
+    fn a_schema_with_nowhere_to_go_is_refused() {
+        let reg = registry(1);
+        let (id, _) = reg
+            .get_or_register(&ChannelDescriptor::new("c"), ChannelType::Double)
+            .unwrap();
+
+        let moved = reg.move_schemas_off_full_stream(0, 0, &HashSet::new(), &[]);
+
+        assert_eq!(moved, vec![id]);
+        assert!(reg.is_refused(id).is_some());
+    }
+
+    #[test]
+    fn a_lowered_schema_byte_budget_applies_to_new_schemas() {
+        let reg = registry(1);
+        reg.lower_schema_byte_budget(1);
+        let err = reg
+            .get_or_register(&ChannelDescriptor::new("c"), ChannelType::Double)
+            .unwrap_err();
+        assert!(matches!(err, AdmissionError::BudgetExceeded(_)), "{err:?}");
+        reg.lower_schema_byte_budget(usize::MAX);
+        assert!(reg
+            .get_or_register(&ChannelDescriptor::new("c"), ChannelType::Double)
+            .is_err());
     }
 }

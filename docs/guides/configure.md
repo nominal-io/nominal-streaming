@@ -169,6 +169,17 @@ With `with_file_fallback`, points that can't be delivered are written to the sam
 
 Closing no longer waits forever on a dead server: it waits at most `close_timeout` (default 30 s). Whatever is still unacknowledged or buffered then goes to the fallback file if there is one, and otherwise is reported as `CloseTimeout` and counted in `points_dropped_on_close`.
 
+### How server errors are handled (v2-grpc)
+
+Channel-writer explains its errors with a reason, the parts of the request at fault and a retry delay. The client acts on them as follows. Servers that send none of these fall back to handling by status code.
+
+- **Throttling** waits the server's retry delay plus jitter, or the client's own backoff without one. When the server names the channels it throttled, such as new channels past the creation limit, only those wait and the rest of the chunk is sent at once.
+- **Invalid columns or points** that the server names are dropped and the rest of the chunk is resent. A rejected column's channel is refused for good. A column rejected because its schema was not declared is declared again and resent.
+- **No write access to the dataset** fails every outstanding chunk at once instead of retrying.
+- **Stream lifetime expiry** reconnects at once.
+- **Limits**: the stream's response headers lower `max_chunk_bytes` and the 8 MiB schema budget to the server's. A stream whose schema budget is full moves channels it has not declared yet to another stream, along with their queued points.
+- **A message too large** for the server is split in half and resent, and later chunks are smaller. Only a single point that is too large is dropped.
+
 ### Errors and metrics (v2-grpc)
 
 Implement `NominalStreamListener::on_v2_error(&self, error: &V2StreamError)` to see problems. A `V2StreamError` has:

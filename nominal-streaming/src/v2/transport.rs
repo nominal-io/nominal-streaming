@@ -480,12 +480,14 @@ impl GrpcWriteStreamClient {
                 .map_err(|e| Status::unavailable(format!("the gRPC channel is closed: {e}")))?;
             let path = PathAndQuery::from_static(WRITE_STREAM_PATH);
             let response = grpc.streaming(request, path, WriteStreamCodec).await?;
-            Ok(response.into_inner())
+            let limits = ServerLimits::from_headers(response.metadata());
+            Ok((limits, response.into_inner()))
         });
 
         WriteStreamCall {
             state: CallState::Opening(opening),
             abandon: Some(abandon),
+            limits: None,
         }
     }
 }
@@ -521,7 +523,42 @@ impl Stream for Requests {
     }
 }
 
-type OpeningCall = JoinHandle<Result<Streaming<WriteStreamResponse>, Status>>;
+type OpeningCall = JoinHandle<Result<(ServerLimits, Streaming<WriteStreamResponse>), Status>>;
+
+/// Response header with the largest request message channel-writer accepts.
+const MAX_MESSAGE_BYTES_HEADER: &str = "x-nominal-max-message-bytes";
+/// Response header with the schema byte budget of one stream.
+const MAX_SCHEMA_BYTES_HEADER: &str = "x-nominal-max-schema-bytes";
+
+/// Limits channel-writer advertises in the response headers of an accepted stream.
+///
+/// Servers that predate the enriched error contract send neither header.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ServerLimits {
+    pub max_message_bytes: Option<usize>,
+    pub max_schema_bytes: Option<usize>,
+}
+
+impl ServerLimits {
+    fn from_headers(headers: &tonic::metadata::MetadataMap) -> Self {
+        let read = |name: &str| {
+            headers
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .filter(|&bytes| bytes > 0)
+        };
+        Self {
+            max_message_bytes: read(MAX_MESSAGE_BYTES_HEADER),
+            max_schema_bytes: read(MAX_SCHEMA_BYTES_HEADER),
+        }
+    }
+
+    /// Whether the server follows the enriched error contract.
+    pub(crate) fn is_advertised(&self) -> bool {
+        self.max_message_bytes.is_some() || self.max_schema_bytes.is_some()
+    }
+}
 
 enum CallState {
     /// Connecting and waiting for the response headers.
@@ -538,6 +575,8 @@ pub(crate) struct WriteStreamCall {
     state: CallState,
     /// Dropping it tells [`Requests`] to abort the call.
     abandon: Option<oneshot::Sender<Infallible>>,
+    /// Set once the response headers arrived.
+    limits: Option<ServerLimits>,
 }
 
 impl WriteStreamCall {
@@ -547,7 +586,10 @@ impl WriteStreamCall {
         loop {
             match &mut self.state {
                 CallState::Opening(opening) => match opening.await {
-                    Ok(Ok(streaming)) => self.state = CallState::Open(Box::new(streaming)),
+                    Ok(Ok((limits, streaming))) => {
+                        self.limits = Some(limits);
+                        self.state = CallState::Open(Box::new(streaming));
+                    }
                     Ok(Err(status)) => return self.finish(Err(Box::new(status))),
                     Err(e) => {
                         let status = Status::unavailable(format!("the call was not opened: {e}"));
@@ -564,6 +606,11 @@ impl WriteStreamCall {
                 CallState::Done => return Ok(None),
             }
         }
+    }
+
+    /// The limits from the response headers, once they arrived.
+    pub(crate) fn server_limits(&self) -> Option<ServerLimits> {
+        self.limits
     }
 
     /// A call that is over must stop sending, whoever ended it.
@@ -598,6 +645,19 @@ fn user_agent_value(agent: &ProductAgent) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn reads_advertised_limits_and_ignores_garbage() {
+        let mut headers = tonic::metadata::MetadataMap::new();
+        headers.insert(MAX_MESSAGE_BYTES_HEADER, "52428800".parse().unwrap());
+        headers.insert(MAX_SCHEMA_BYTES_HEADER, "lots".parse().unwrap());
+        let limits = ServerLimits::from_headers(&headers);
+        assert_eq!(limits.max_message_bytes, Some(52_428_800));
+        assert_eq!(limits.max_schema_bytes, None);
+        assert!(limits.is_advertised());
+        assert!(!ServerLimits::from_headers(&tonic::metadata::MetadataMap::new()).is_advertised());
+    }
+
     use nominal_api::tonic::nominal::channel_writer::v2::write_stream_request::Request;
     use nominal_api::tonic::nominal::channel_writer::v2::ChannelType;
     use nominal_api::tonic::nominal::channel_writer::v2::WriteChunk;

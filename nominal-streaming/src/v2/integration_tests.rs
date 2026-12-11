@@ -85,6 +85,9 @@ enum MockAction {
     EndInvalidArgument(String),
     /// End the stream immediately with oversized-message `RESOURCE_EXHAUSTED`.
     EndOversized,
+    /// End the stream with a `RESOURCE_EXHAUSTED` that carries neither details nor the gRPC
+    /// size wording, as the transport sends for an oversized message.
+    EndResourceExhaustedBare,
     /// Return a per-message `Rejected` response and keep the stream open.
     Reject { code: i32, message: String },
     /// Like [`Self::Reject`], with `google.rpc.Status` details attached.
@@ -130,6 +133,20 @@ struct MockServerState {
     refused_channels: Mutex<HashSet<String>>,
     /// Chunks containing any of these channels are never answered (the call hangs).
     hang_channels: Mutex<HashSet<String>>,
+    /// Response headers sent on every accepted stream.
+    response_headers: Mutex<Vec<(&'static str, String)>>,
+    /// The next declarations are rejected with these details, one each.
+    declaration_rejections: Mutex<VecDeque<DeclarationRejection>>,
+    /// Encoded size of every chunk request received.
+    chunk_request_bytes: Mutex<Vec<usize>>,
+}
+
+#[derive(Debug)]
+struct DeclarationRejection {
+    code: Code,
+    details: Vec<nominal_api::tonic::google::protobuf::Any>,
+    /// Whether the server keeps the schemas anyway, as when they were already in use.
+    register_anyway: bool,
 }
 
 impl MockServerState {
@@ -209,6 +226,7 @@ impl StreamingService<WriteStreamRequest> for WriteStreamHandler {
                 return Err(err);
             }
 
+            let response_headers = state.response_headers.lock().clone();
             let mut inbound = request.into_inner();
             let (tx, rx) = mpsc::channel::<Result<WriteStreamResponse, Status>>(16);
 
@@ -240,6 +258,27 @@ impl StreamingService<WriteStreamRequest> for WriteStreamHandler {
                             let channels: Vec<String> =
                                 decl.schemas.iter().map(|s| s.channel.clone()).collect();
                             state.declarations.lock().push(channels.clone());
+                            let rejection = state.declaration_rejections.lock().pop_front();
+                            if let Some(rejection) = rejection {
+                                if rejection.register_anyway {
+                                    for schema in decl.schemas {
+                                        schemas.insert(schema.schema_id, schema);
+                                    }
+                                }
+                                let _ = tx
+                                    .send(Ok(WriteStreamResponse {
+                                        response: Some(WsResponse::Rejected(Rejected {
+                                            sequence_number: msg.sequence_number,
+                                            status: Some(RpcStatus {
+                                                code: rejection.code as i32,
+                                                message: String::new(),
+                                                details: rejection.details,
+                                            }),
+                                        })),
+                                    }))
+                                    .await;
+                                continue;
+                            }
                             let refused = {
                                 let refused_channels = state.refused_channels.lock();
                                 channels.iter().any(|c| refused_channels.contains(c))
@@ -267,6 +306,10 @@ impl StreamingService<WriteStreamRequest> for WriteStreamHandler {
                         }
                         Some(WsRequest::Chunk(chunk)) => {
                             state.chunks_received.fetch_add(1, Ordering::SeqCst);
+                            state
+                                .chunk_request_bytes
+                                .lock()
+                                .push(prost::Message::encoded_len(&chunk));
                             let hangs = {
                                 let hang_channels = state.hang_channels.lock();
                                 chunk.channels.iter().any(|ch| {
@@ -311,6 +354,10 @@ impl StreamingService<WriteStreamRequest> for WriteStreamHandler {
                                             "gRPC message exceeds maximum size 52428800",
                                         )))
                                         .await;
+                                    return;
+                                }
+                                MockAction::EndResourceExhaustedBare => {
+                                    let _ = tx.send(Err(Status::resource_exhausted(""))).await;
                                     return;
                                 }
                                 MockAction::EndUnauthenticated => {
@@ -472,7 +519,13 @@ impl StreamingService<WriteStreamRequest> for WriteStreamHandler {
                 }
             });
 
-            Ok(tonic::Response::new(ReceiverStream::new(rx)))
+            let mut response = tonic::Response::new(ReceiverStream::new(rx));
+            for (name, value) in response_headers {
+                if let Ok(value) = value.parse() {
+                    response.metadata_mut().insert(name, value);
+                }
+            }
+            Ok(response)
         })
     }
 }
@@ -932,9 +985,9 @@ async fn v2_drops_head_on_invalid_argument_and_replays_rest() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn v2_drops_head_on_oversized_resource_exhausted_and_replays_rest() {
+async fn v2_oversized_head_is_resent_in_halves_without_losing_points() {
     let (base_url, state, server) = start_mock_server().await;
-    state.push_chunk_actions([MockAction::EndOversized, MockAction::Accept]);
+    state.push_chunk_actions([MockAction::EndOversized]);
 
     let listener = RecordingListener::new();
     let stream = build_v2_stream(
@@ -947,9 +1000,8 @@ async fn v2_drops_head_on_oversized_resource_exhausted_and_replays_rest() {
         Arc::clone(&listener),
     );
 
-    let ch = ChannelDescriptor::new("oversized");
     {
-        let mut w = stream.double_writer(ch);
+        let mut w = stream.double_writer(ChannelDescriptor::new("oversized"));
         for i in 0..25u64 {
             w.push(Duration::from_secs(1_700_000_000 + i), i as f64);
         }
@@ -957,18 +1009,41 @@ async fn v2_drops_head_on_oversized_resource_exhausted_and_replays_rest() {
 
     stream.flush_async().await;
     let metrics = stream.v2_metrics().unwrap();
-    assert_eq!(metrics.chunks_dropped, 1);
-    assert!(metrics.points_acked > 0);
-    assert_eq!(metrics.points_acked + metrics.points_rejected, 25);
+    assert_eq!(metrics.chunks_dropped, 0);
+    assert_eq!(metrics.points_acked, 25);
+    let mut values = state.recorded_doubles_for("oversized");
+    values.sort_by(f64::total_cmp);
+    assert_eq!(values, (0..25).map(|i| i as f64).collect::<Vec<_>>());
+    assert!(listener.errors().is_empty(), "{:?}", listener.errors());
     drop(stream);
+    server.abort();
+}
 
-    let errors = listener.errors();
-    assert!(
-        errors
-            .iter()
-            .any(|e| e.kind == V2StreamErrorKind::OversizedMessageHeadDropped),
-        "expected OversizedMessageHeadDropped in {errors:?}"
-    );
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_oversized_single_point_is_dropped_and_the_rest_replayed() {
+    let (base_url, state, server) = start_mock_server().await;
+    state.push_chunk_actions([MockAction::EndOversized]);
+
+    let listener = RecordingListener::new();
+    let stream = build_v2_stream(&base_url, fast_retry_opts(), Arc::clone(&listener));
+
+    stream
+        .double_writer(ChannelDescriptor::new("huge"))
+        .push(Duration::from_secs(BASE_SECS), 1.0);
+    stream.flush_async().await;
+    stream
+        .double_writer(ChannelDescriptor::new("after"))
+        .push(Duration::from_secs(BASE_SECS), 2.0);
+    stream.flush_async().await;
+
+    let metrics = stream.v2_metrics().unwrap();
+    assert_eq!(metrics.chunks_dropped, 1);
+    assert_eq!(state.recorded_doubles_for("after"), vec![2.0]);
+    assert!(listener
+        .errors()
+        .iter()
+        .any(|e| e.kind == V2StreamErrorKind::OversizedMessageHeadDropped));
+    drop(stream);
     server.abort();
 }
 
@@ -1620,6 +1695,179 @@ async fn v2_column_rejected_as_undeclared_is_declared_again_and_resent() {
 
     assert_eq!(state.recorded_doubles_for("forgotten"), vec![1.0]);
     assert_eq!(declarations_of(&state, "forgotten"), 2);
+    drop(stream);
+    server.abort();
+}
+
+const NEW_SERVER_HEADERS: [(&str, &str); 2] = [
+    ("x-nominal-max-message-bytes", "52428800"),
+    ("x-nominal-max-schema-bytes", "8388608"),
+];
+
+fn advertise_limits(state: &MockServerState, headers: &[(&'static str, &str)]) {
+    *state.response_headers.lock() = headers
+        .iter()
+        .map(|(name, value)| (*name, value.to_string()))
+        .collect();
+}
+
+async fn wait_for_doubles(state: &MockServerState, channel: &str, expected: &[f64]) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while state.recorded_doubles_for(channel) != expected {
+        assert!(
+            Instant::now() < deadline,
+            "{channel} recorded {:?}",
+            state.recorded_doubles_for(channel)
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_chunks_shrink_to_the_advertised_max_message_bytes() {
+    const ADVERTISED_MAX_MESSAGE_BYTES: usize = 300;
+    let (base_url, state, server) = start_mock_server().await;
+    advertise_limits(
+        &state,
+        &[(
+            "x-nominal-max-message-bytes",
+            &ADVERTISED_MAX_MESSAGE_BYTES.to_string(),
+        )],
+    );
+    let stream = build_v2_stream(&base_url, fast_retry_opts(), RecordingListener::new());
+
+    stream
+        .double_writer(ChannelDescriptor::new("limited"))
+        .push(Duration::from_secs(BASE_SECS), 0.0);
+    stream.flush_async().await;
+    {
+        let mut writer = stream.double_writer(ChannelDescriptor::new("limited"));
+        for i in 1..200u64 {
+            writer.push(Duration::from_secs(BASE_SECS + i), i as f64);
+        }
+    }
+    stream.flush_async().await;
+
+    assert_eq!(state.recorded_doubles_for("limited").len(), 200);
+    let sizes = state.chunk_request_bytes.lock().clone();
+    assert!(sizes.len() > 2, "{sizes:?}");
+    assert!(
+        sizes[1..]
+            .iter()
+            .all(|&bytes| bytes <= ADVERTISED_MAX_MESSAGE_BYTES),
+        "{sizes:?}"
+    );
+    drop(stream);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_bare_resource_exhausted_from_a_new_server_splits_the_head() {
+    let (base_url, state, server) = start_mock_server().await;
+    advertise_limits(&state, &NEW_SERVER_HEADERS);
+    state.push_chunk_actions([MockAction::EndResourceExhaustedBare]);
+    let stream = build_v2_stream(&base_url, fast_retry_opts(), RecordingListener::new());
+
+    {
+        let mut writer = stream.double_writer(ChannelDescriptor::new("big"));
+        for i in 0..10u64 {
+            writer.push(Duration::from_secs(BASE_SECS + i), i as f64);
+        }
+    }
+    stream.flush_async().await;
+
+    assert_eq!(state.chunks_received.load(Ordering::SeqCst), 3);
+    assert_eq!(state.recorded_doubles_for("big").len(), 10);
+    drop(stream);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_bare_resource_exhausted_from_an_old_server_replays_the_head_whole() {
+    let (base_url, state, server) = start_mock_server().await;
+    state.push_chunk_actions([MockAction::EndResourceExhaustedBare]);
+    let stream = build_v2_stream(&base_url, fast_retry_opts(), RecordingListener::new());
+
+    {
+        let mut writer = stream.double_writer(ChannelDescriptor::new("big"));
+        for i in 0..10u64 {
+            writer.push(Duration::from_secs(BASE_SECS + i), i as f64);
+        }
+    }
+    stream.flush_async().await;
+
+    assert_eq!(state.chunks_received.load(Ordering::SeqCst), 2);
+    assert_eq!(state.recorded_doubles_for("big").len(), 10);
+    drop(stream);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_schema_ids_already_in_use_are_not_declared_again() {
+    let (base_url, state, server) = start_mock_server().await;
+    state
+        .declaration_rejections
+        .lock()
+        .push_back(DeclarationRejection {
+            code: Code::InvalidArgument,
+            details: vec![
+                status_details::error_info("SCHEMA_ID_IN_USE", &[]),
+                status_details::bad_request(&["declare_schemas.schemas[0]"]),
+            ],
+            register_anyway: true,
+        });
+    let stream = build_v2_stream(&base_url, fast_retry_opts(), RecordingListener::new());
+
+    stream
+        .double_writer(ChannelDescriptor::new("held"))
+        .push(Duration::from_secs(BASE_SECS), 1.0);
+    stream
+        .double_writer(ChannelDescriptor::new("fresh"))
+        .push(Duration::from_secs(BASE_SECS), 2.0);
+    stream.flush_async().await;
+
+    assert_eq!(declarations_of(&state, "held"), 1);
+    assert_eq!(declarations_of(&state, "fresh"), 2);
+    assert_eq!(state.recorded_doubles_for("held"), vec![1.0]);
+    assert_eq!(state.recorded_doubles_for("fresh"), vec![2.0]);
+    assert_eq!(state.undeclared_schema_violations.load(Ordering::SeqCst), 0);
+    drop(stream);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_schemas_over_the_server_schema_budget_move_to_another_stream() {
+    let (base_url, state, server) = start_mock_server().await;
+    state
+        .declaration_rejections
+        .lock()
+        .push_back(DeclarationRejection {
+            code: Code::ResourceExhausted,
+            details: vec![status_details::error_info(
+                "SCHEMA_LIMIT_EXCEEDED",
+                &[("maxSchemaBytes", "8388608"), ("schemaBytes", "8388608")],
+            )],
+            register_anyway: false,
+        });
+    let listener = RecordingListener::new();
+    let stream = build_v2_stream(
+        &base_url,
+        fast_retry_opts().with_pool_size(2),
+        Arc::clone(&listener),
+    );
+
+    stream
+        .double_writer(ChannelDescriptor::new("first"))
+        .push(Duration::from_secs(BASE_SECS), 1.0);
+    stream
+        .double_writer(ChannelDescriptor::new("second"))
+        .push(Duration::from_secs(BASE_SECS), 2.0);
+    stream.flush_async().await;
+    wait_for_doubles(&state, "first", &[1.0]).await;
+    wait_for_doubles(&state, "second", &[2.0]).await;
+
+    assert_eq!(state.streams_opened.load(Ordering::SeqCst), 2);
+    assert!(listener.errors().is_empty(), "{:?}", listener.errors());
     drop(stream);
     server.abort();
 }
