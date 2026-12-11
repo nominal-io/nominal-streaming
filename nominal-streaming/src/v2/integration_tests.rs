@@ -1489,6 +1489,47 @@ async fn v2_throttled_chunk_waits_the_server_retry_delay() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_throttled_columns_are_held_while_the_rest_of_the_chunk_is_sent() {
+    let (base_url, state, server) = start_mock_server().await;
+    let retry_delay = Duration::from_secs(1);
+    state.push_chunk_actions([MockAction::RejectWithDetails {
+        code: Code::ResourceExhausted,
+        details: vec![
+            status_details::error_info("THROTTLED", &[("limit", "NEW_CHANNEL_CREATION")]),
+            status_details::retry_info(retry_delay),
+            status_details::bad_request(&["chunk.channels[1]"]),
+        ],
+    }]);
+    let stream = build_v2_stream(&base_url, fast_retry_opts(), RecordingListener::new());
+
+    let started = Instant::now();
+    stream
+        .double_writer(ChannelDescriptor::new("existing"))
+        .push(Duration::from_secs(BASE_SECS), 1.0);
+    stream
+        .double_writer(ChannelDescriptor::new("new"))
+        .push(Duration::from_secs(BASE_SECS), 2.0);
+    while state.recorded_doubles_for("existing").is_empty() {
+        assert!(
+            started.elapsed() < retry_delay,
+            "existing column waited out the throttle"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(state.recorded_doubles_for("new").is_empty());
+
+    stream.flush_async().await;
+
+    assert!(started.elapsed() >= retry_delay, "{:?}", started.elapsed());
+    assert_eq!(state.recorded_doubles_for("existing"), vec![1.0]);
+    assert_eq!(state.recorded_doubles_for("new"), vec![2.0]);
+    assert_eq!(state.chunks_received.load(Ordering::SeqCst), 3);
+    assert_eq!(stream.v2_metrics().unwrap().points_acked, 2);
+    drop(stream);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v2_stream_throttled_at_open_reconnects_after_the_server_retry_delay() {
     let (base_url, state, server) = start_mock_server().await;
     let retry_delay = Duration::from_millis(400);

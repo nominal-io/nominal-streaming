@@ -13,6 +13,7 @@
 //! O(points) rather than re-encoding candidate chunks.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -677,6 +678,88 @@ fn finish(
     }
 }
 
+/// Splits `chunk` into the columns not in `held_columns` and the columns in it, in that order.
+///
+/// A server that throttles a few columns of a chunk names them, so the rest can be sent at once.
+/// Gives the chunk back unchanged when it does not decode or when either part would be empty.
+/// The permit is divided so each part's permit equals its `encoded_bytes`.
+pub(crate) fn split_columns(
+    chunk: PreparedChunk,
+    held_columns: &BTreeSet<usize>,
+    registry: &PoolSchemaRegistry,
+) -> Result<(PreparedChunk, PreparedChunk), PreparedChunk> {
+    split_columns_with(chunk, held_columns, |id| registry.get_descriptor(id))
+}
+
+fn split_columns_with(
+    chunk: PreparedChunk,
+    held_columns: &BTreeSet<usize>,
+    describe: impl Fn(u32) -> Option<ChannelDescriptor>,
+) -> Result<(PreparedChunk, PreparedChunk), PreparedChunk> {
+    let Ok(decoded) = WriteChunk::decode(chunk.encoded_chunk.as_ref()) else {
+        return Err(chunk);
+    };
+    let column_count = decoded.channels.len();
+    let held_count = held_columns.range(..column_count).count();
+    if held_count == 0 || held_count == column_count {
+        return Err(chunk);
+    }
+    let PreparedChunk {
+        mut permit,
+        retry_count,
+        ..
+    } = chunk;
+    let (held, sent): (Vec<_>, Vec<_>) = decoded
+        .channels
+        .into_iter()
+        .enumerate()
+        .partition(|(index, _)| held_columns.contains(index));
+    let sent = draft_of(sent.into_iter().map(|(_, column)| column).collect());
+    let held = draft_of(held.into_iter().map(|(_, column)| column).collect());
+
+    let mut held_permit = permit.split_off(held.encoded_bytes);
+    held_permit.adjust(held.encoded_bytes);
+    permit.adjust(sent.encoded_bytes);
+    let mut sent = finish(sent, permit, &describe);
+    let mut held = finish(held, held_permit, &describe);
+    sent.retry_count = retry_count;
+    held.retry_count = retry_count;
+    Ok((sent, held))
+}
+
+fn draft_of(channels: Vec<ChannelData>) -> Draft {
+    let counts: Vec<(u32, usize)> = channels
+        .iter()
+        .map(|column| (column.schema_id, points_in(column)))
+        .collect();
+    let schema_ids = counts.iter().map(|(id, _)| *id).collect();
+    let total_points = counts.iter().map(|(_, n)| *n).sum();
+    let encoded_chunk = Bytes::from(WriteChunk { channels }.encode_to_vec());
+    let encoded_bytes = request_len(encoded_chunk.len());
+    Draft {
+        encoded_chunk,
+        schema_ids,
+        counts,
+        total_points,
+        encoded_bytes,
+    }
+}
+
+fn points_in(column: &ChannelData) -> usize {
+    match &column.data {
+        Some(channel_data::Data::Points(points)) => points
+            .axes
+            .as_ref()
+            .and_then(|axes| axes.domain.as_ref())
+            .map_or(0, |axis_values::Domain::Time(time)| time.timestamps.len()),
+        Some(channel_data::Data::Logs(logs)) => logs
+            .timestamps
+            .as_ref()
+            .map_or(0, |time| time.timestamps.len()),
+        None => 0,
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Stream buffer
 // ---------------------------------------------------------------------------------------------
@@ -1165,6 +1248,50 @@ mod tests {
         assert_eq!(budget.used_bytes(), sum);
         drop(chunks);
         assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn split_columns_separates_held_columns_and_divides_the_permit() {
+        let mut columns = BTreeMap::new();
+        columns.insert(1, ColumnarPoints::from_points_type(doubles(3)).unwrap());
+        columns.insert(2, ColumnarPoints::from_points_type(strings(2, 4)).unwrap());
+        columns.insert(3, ColumnarPoints::from_points_type(doubles(5)).unwrap());
+        let (budget, mut chunks) = build(columns, 1 << 20);
+        let mut chunk = chunks.pop().unwrap();
+        chunk.retry_count = 2;
+
+        let (sent, held) = split_columns_with(chunk, &BTreeSet::from([1]), describe).unwrap();
+
+        assert_eq!(sent.schema_ids, vec![1, 3]);
+        assert_eq!(sent.point_count, 8);
+        assert_eq!(held.schema_ids, vec![2]);
+        assert_eq!(held.point_count, 2);
+        assert_eq!(
+            held.affected_channels[0].channel,
+            ChannelDescriptor::new("ch2")
+        );
+        assert_eq!((sent.retry_count, held.retry_count), (2, 2));
+        assert_eq!(sent.decode_chunk().channels.len(), 2);
+        for part in [&sent, &held] {
+            assert_eq!(part.permit.bytes(), part.encoded_bytes);
+            assert_eq!(part.encoded_bytes, request_len(part.encoded_chunk.len()));
+        }
+        assert_eq!(budget.used_bytes(), sent.encoded_bytes + held.encoded_bytes);
+        drop((sent, held));
+        assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn split_columns_returns_the_chunk_when_every_column_or_none_is_held() {
+        let mut columns = BTreeMap::new();
+        columns.insert(1, ColumnarPoints::from_points_type(doubles(3)).unwrap());
+        columns.insert(2, ColumnarPoints::from_points_type(doubles(3)).unwrap());
+        let (_budget, mut chunks) = build(columns, 1 << 20);
+        let chunk = chunks.pop().unwrap();
+
+        let chunk = split_columns_with(chunk, &BTreeSet::from([0, 1]), describe).unwrap_err();
+        let chunk = split_columns_with(chunk, &BTreeSet::from([7]), describe).unwrap_err();
+        assert_eq!(chunk.schema_ids, vec![1, 2]);
     }
 
     #[test]

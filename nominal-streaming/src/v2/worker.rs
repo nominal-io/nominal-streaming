@@ -52,6 +52,7 @@ use tracing::warn;
 
 use super::budget::ByteBudget;
 use super::chunk_builder::build_chunks;
+use super::chunk_builder::split_columns;
 use super::chunk_builder::ColumnarPoints;
 use super::chunk_builder::PreparedChunk;
 use super::chunk_builder::StreamBuffer;
@@ -304,6 +305,7 @@ enum LoopEvent {
     DrainBuffer,
     ReconnectDue,
     SendHoldExpired,
+    ParkedChunkDue,
 }
 
 struct StreamOwner {
@@ -327,6 +329,9 @@ struct StreamOwner {
     reconnect_at: Option<Instant>,
     /// No message is sent before this instant (backoff after a retryable rejection).
     send_hold_until: Option<Instant>,
+    /// Columns the server throttled, split off their chunk and held until the server's delay
+    /// passes while the rest of the stream keeps sending.
+    parked_chunks: Vec<(Instant, u64, PreparedChunk)>,
     streams_opened: u64,
     rng: XorShift64,
     /// Schemas that are declared one per `DeclareSchemas` after a batch they were in failed.
@@ -361,6 +366,7 @@ impl StreamOwner {
             next_backoff,
             reconnect_at: None,
             send_hold_until: None,
+            parked_chunks: Vec::new(),
             streams_opened: 0,
             rng,
             isolate_schemas: HashSet::new(),
@@ -389,6 +395,7 @@ impl StreamOwner {
             if self.aborted || self.is_finished() {
                 break;
             }
+            self.release_due_parked_chunks();
             self.maybe_connect();
             if self
                 .send_hold_until
@@ -418,6 +425,7 @@ impl StreamOwner {
             } else {
                 None
             };
+            let parked_deadline = self.parked_chunks.iter().map(|(until, ..)| *until).min();
             let close_deadline = self.close_deadline;
             let control_open = self.control_open;
 
@@ -437,6 +445,7 @@ impl StreamOwner {
                 _ = drain_tick.tick() => LoopEvent::DrainBuffer,
                 () = sleep_until_opt(reconnect_deadline) => LoopEvent::ReconnectDue,
                 () = sleep_until_opt(hold_deadline) => LoopEvent::SendHoldExpired,
+                () = sleep_until_opt(parked_deadline) => LoopEvent::ParkedChunkDue,
             };
 
             match event {
@@ -456,8 +465,10 @@ impl StreamOwner {
                 LoopEvent::SendSlot(Err(_)) => self.handle_outbound_closed(),
                 LoopEvent::DrainBuffer => self.maybe_drain_buffer(),
                 // The next iteration checks stall spill, reconnects, or sends.
-                LoopEvent::StallSpillDue | LoopEvent::ReconnectDue | LoopEvent::SendHoldExpired => {
-                }
+                LoopEvent::StallSpillDue
+                | LoopEvent::ReconnectDue
+                | LoopEvent::SendHoldExpired
+                | LoopEvent::ParkedChunkDue => {}
             }
         }
 
@@ -473,6 +484,7 @@ impl StreamOwner {
         self.shutting_down
             && self.ctx.buffer.is_empty()
             && self.ready_chunks.is_empty()
+            && self.parked_chunks.is_empty()
             && self.pending.is_empty()
             && nothing_unacked
     }
@@ -813,6 +825,22 @@ impl StreamOwner {
             } => {
                 self.ctx.metrics.dec_in_flight_chunks();
                 let transient = code.is_some_and(is_transient_rejection);
+                if transient && details.reason == Some(Reason::Throttled) {
+                    match split_columns(chunk, &details.chunk_channels(), &self.ctx.registry) {
+                        Ok((sent, held)) => {
+                            self.park_throttled_columns(
+                                chunk_id,
+                                sent,
+                                held,
+                                &details,
+                                status_code,
+                            );
+                            self.complete_ready_flushes();
+                            return;
+                        }
+                        Err(whole) => chunk = whole,
+                    }
+                }
                 if transient && chunk.retry_count < self.ctx.opts.max_chunk_retries {
                     chunk.retry_count += 1;
                     let delay = match details.retry_delay {
@@ -1447,6 +1475,13 @@ impl StreamOwner {
             }
         }
         outstanding.extend(self.ready_chunks.drain(..));
+        let mut parked = std::mem::take(&mut self.parked_chunks);
+        parked.sort_by_key(|(_, chunk_id, _)| *chunk_id);
+        outstanding.extend(
+            parked
+                .into_iter()
+                .map(|(_, chunk_id, chunk)| (chunk_id, chunk)),
+        );
         outstanding
     }
 
@@ -1459,6 +1494,86 @@ impl StreamOwner {
             } else {
                 self.ready_chunks.push_back((chunk_id, chunk));
             }
+        }
+        let parked = std::mem::take(&mut self.parked_chunks);
+        for (until, chunk_id, chunk) in parked {
+            if chunk.schema_ids.iter().any(|id| schema_ids.contains(id)) {
+                self.queue_resolution(chunk_id, chunk, outcome.clone());
+            } else {
+                self.parked_chunks.push((until, chunk_id, chunk));
+            }
+        }
+    }
+
+    /// Sends the columns the server did not throttle at once and holds the throttled ones for
+    /// the server's delay, or gives up on them once they ran out of retries.
+    fn park_throttled_columns(
+        &mut self,
+        chunk_id: u64,
+        sent: PreparedChunk,
+        mut held: PreparedChunk,
+        details: &ErrorDetails,
+        status_code: Option<i32>,
+    ) {
+        self.ready_chunks.push_front((chunk_id, sent));
+        if held.retry_count >= self.ctx.opts.max_chunk_retries {
+            error!(
+                stream_index = self.ctx.stream_index,
+                chunk_id,
+                columns = held.schema_ids.len(),
+                points = held.point_count,
+                limit = details.limit(),
+                "channel-writer kept throttling v2 columns; giving up on them"
+            );
+            let message = format!("columns throttled after {} retries", held.retry_count);
+            self.queue_resolution(
+                chunk_id,
+                held,
+                Outcome::new(
+                    V2StreamErrorKind::ServerRejected,
+                    PointLoss::ServerRejected,
+                    message,
+                    status_code,
+                ),
+            );
+            return;
+        }
+        held.retry_count += 1;
+        let delay = match details.retry_delay {
+            Some(server_delay) => self.after_server_delay(server_delay),
+            None => self.rng.jitter(exponential_delay(
+                self.ctx.opts.initial_reconnect_backoff,
+                self.ctx.opts.max_reconnect_backoff,
+                held.retry_count,
+            )),
+        };
+        warn!(
+            stream_index = self.ctx.stream_index,
+            chunk_id,
+            retry = held.retry_count,
+            columns = held.schema_ids.len(),
+            points = held.point_count,
+            limit = details.limit(),
+            ?delay,
+            "channel-writer throttled some v2 columns; sending the rest now and holding those"
+        );
+        self.parked_chunks
+            .push((Instant::now() + delay, chunk_id, held));
+    }
+
+    /// Returns parked chunks whose delay has passed to the front of `ready_chunks`.
+    fn release_due_parked_chunks(&mut self) {
+        if self.parked_chunks.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let (mut due, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.parked_chunks)
+            .into_iter()
+            .partition(|(until, ..)| *until <= now);
+        self.parked_chunks = waiting;
+        due.sort_by_key(|(_, chunk_id, _)| *chunk_id);
+        for (_, chunk_id, chunk) in due.into_iter().rev() {
+            self.ready_chunks.push_front((chunk_id, chunk));
         }
     }
 
@@ -1718,9 +1833,11 @@ impl StreamOwner {
                 InFlightKind::DeclareSchemas { .. } => None,
             });
         let ready_ids = self.ready_chunks.iter().map(|(chunk_id, _)| *chunk_id);
+        let parked_ids = self.parked_chunks.iter().map(|(_, chunk_id, _)| *chunk_id);
         let pending_ids = self.pending.iter().map(|p| p.chunk_id);
         let oldest_outstanding = unacked_ids
             .chain(ready_ids)
+            .chain(parked_ids)
             .chain(pending_ids)
             .min()
             .unwrap_or(u64::MAX);

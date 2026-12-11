@@ -5,6 +5,7 @@
 //! from `WriteStreamRequest`). Clients switch on these, never on the message text. Servers that
 //! predate the enriched contract send none of them, so every field here is optional.
 
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -163,6 +164,17 @@ impl ErrorDetails {
         self.metadata.get(LIMIT_METADATA_KEY).map(String::as_str)
     }
 
+    /// Indexes of the whole columns the violations name, ascending.
+    pub(crate) fn chunk_channels(&self) -> BTreeSet<usize> {
+        self.violations
+            .iter()
+            .filter_map(|target| match target {
+                ViolationTarget::ChunkChannel(index) => Some(*index),
+                ViolationTarget::DeclaredSchema(_) | ViolationTarget::ChunkPoint { .. } => None,
+            })
+            .collect()
+    }
+
     fn absorb(&mut self, any: &Any) {
         match any.type_url.as_str() {
             ERROR_INFO_TYPE_URL => {
@@ -232,23 +244,24 @@ pub(crate) fn retry_info(delay: Duration) -> Any {
 }
 
 #[cfg(test)]
+pub(crate) fn bad_request(fields: &[&str]) -> Any {
+    any(
+        BAD_REQUEST_TYPE_URL,
+        &BadRequestProto {
+            field_violations: fields
+                .iter()
+                .map(|field| FieldViolationProto {
+                    field: field.to_string(),
+                    ..Default::default()
+                })
+                .collect(),
+        },
+    )
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    fn bad_request(fields: &[&str]) -> Any {
-        any(
-            BAD_REQUEST_TYPE_URL,
-            &BadRequestProto {
-                field_violations: fields
-                    .iter()
-                    .map(|field| FieldViolationProto {
-                        field: field.to_string(),
-                        ..Default::default()
-                    })
-                    .collect(),
-            },
-        )
-    }
 
     fn status(details: Vec<Any>) -> RpcStatus {
         RpcStatus {
