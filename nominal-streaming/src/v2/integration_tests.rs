@@ -1529,6 +1529,101 @@ async fn v2_throttled_columns_are_held_while_the_rest_of_the_chunk_is_sent() {
     server.abort();
 }
 
+fn declarations_of(state: &MockServerState, channel: &str) -> usize {
+    state
+        .declarations
+        .lock()
+        .iter()
+        .filter(|declared| declared.iter().any(|name| name == channel))
+        .count()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_invalid_column_is_dropped_and_refused_while_the_rest_is_resent() {
+    let (base_url, state, server) = start_mock_server().await;
+    state.push_chunk_actions([MockAction::RejectWithDetails {
+        code: Code::InvalidArgument,
+        details: vec![status_details::bad_request_with_reasons(&[(
+            "chunk.channels[1]",
+            "CHANNEL_TYPE_MISMATCH",
+        )])],
+    }]);
+    let listener = RecordingListener::new();
+    let stream = build_v2_stream(&base_url, fast_retry_opts(), Arc::clone(&listener));
+
+    stream
+        .double_writer(ChannelDescriptor::new("good"))
+        .push(Duration::from_secs(BASE_SECS), 1.0);
+    stream
+        .double_writer(ChannelDescriptor::new("mistyped"))
+        .push(Duration::from_secs(BASE_SECS), 2.0);
+    stream.flush_async().await;
+    stream
+        .double_writer(ChannelDescriptor::new("mistyped"))
+        .push(Duration::from_secs(BASE_SECS + 1), 3.0);
+    stream.flush_async().await;
+
+    assert_eq!(state.recorded_doubles_for("good"), vec![1.0]);
+    assert!(state.recorded_doubles_for("mistyped").is_empty());
+    assert_eq!(declarations_of(&state, "mistyped"), 1);
+    assert_eq!(state.chunks_received.load(Ordering::SeqCst), 2);
+    assert!(listener.errors().iter().any(|e| {
+        e.kind == V2StreamErrorKind::ServerRejected
+            && e.affected_channels
+                .iter()
+                .all(|c| c.channel.name == "mistyped")
+    }));
+    drop(stream);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_invalid_points_are_dropped_and_the_rest_of_their_column_is_resent() {
+    let (base_url, state, server) = start_mock_server().await;
+    state.push_chunk_actions([MockAction::RejectWithDetails {
+        code: Code::InvalidArgument,
+        details: vec![status_details::bad_request(&[
+            "chunk.channels[0].points.axes.time.timestamps[1]",
+        ])],
+    }]);
+    let stream = build_v2_stream(&base_url, fast_retry_opts(), RecordingListener::new());
+
+    let mut writer = stream.double_writer(ChannelDescriptor::new("mostly_valid"));
+    for (offset, value) in [1.0, 2.0, 3.0].into_iter().enumerate() {
+        writer.push(Duration::from_secs(BASE_SECS + offset as u64), value);
+    }
+    drop(writer);
+    stream.flush_async().await;
+
+    assert_eq!(state.recorded_doubles_for("mostly_valid"), vec![1.0, 3.0]);
+    assert_eq!(stream.v2_metrics().unwrap().points_acked, 2);
+    drop(stream);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_column_rejected_as_undeclared_is_declared_again_and_resent() {
+    let (base_url, state, server) = start_mock_server().await;
+    state.push_chunk_actions([MockAction::RejectWithDetails {
+        code: Code::InvalidArgument,
+        details: vec![status_details::bad_request_with_reasons(&[(
+            "chunk.channels[0]",
+            "SCHEMA_NOT_DECLARED",
+        )])],
+    }]);
+    let stream = build_v2_stream(&base_url, fast_retry_opts(), RecordingListener::new());
+
+    stream
+        .double_writer(ChannelDescriptor::new("forgotten"))
+        .push(Duration::from_secs(BASE_SECS), 1.0);
+    stream.flush_async().await;
+
+    assert_eq!(state.recorded_doubles_for("forgotten"), vec![1.0]);
+    assert_eq!(declarations_of(&state, "forgotten"), 2);
+    drop(stream);
+    server.abort();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v2_stream_throttled_at_open_reconnects_after_the_server_retry_delay() {
     let (base_url, state, server) = start_mock_server().await;

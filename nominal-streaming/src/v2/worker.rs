@@ -26,6 +26,7 @@
 //! is configured (on a blocking thread), or counted as lost; either way the listener is told.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
@@ -52,7 +53,8 @@ use tracing::warn;
 
 use super::budget::ByteBudget;
 use super::chunk_builder::build_chunks;
-use super::chunk_builder::split_columns;
+use super::chunk_builder::carve_chunk;
+use super::chunk_builder::Carve;
 use super::chunk_builder::ColumnarPoints;
 use super::chunk_builder::PreparedChunk;
 use super::chunk_builder::StreamBuffer;
@@ -826,8 +828,12 @@ impl StreamOwner {
                 self.ctx.metrics.dec_in_flight_chunks();
                 let transient = code.is_some_and(is_transient_rejection);
                 if transient && details.reason == Some(Reason::Throttled) {
-                    match split_columns(chunk, &details.chunk_channels(), &self.ctx.registry) {
-                        Ok((sent, held)) => {
+                    let carve = Carve {
+                        columns: details.chunk_channels(),
+                        ..Carve::default()
+                    };
+                    match carve_chunk(chunk, &carve, &self.ctx.registry) {
+                        Ok((Some(sent), held)) => {
                             self.park_throttled_columns(
                                 chunk_id,
                                 sent,
@@ -838,7 +844,22 @@ impl StreamOwner {
                             self.complete_ready_flushes();
                             return;
                         }
-                        Err(whole) => chunk = whole,
+                        Ok((None, whole)) | Err(whole) => chunk = whole,
+                    }
+                }
+                if code == Some(Code::InvalidArgument) && !details.violations.is_empty() {
+                    match self.salvage_invalid_chunk(
+                        chunk_id,
+                        chunk,
+                        &details,
+                        &message,
+                        status_code,
+                    ) {
+                        Some(unsalvaged) => chunk = unsalvaged,
+                        None => {
+                            self.complete_ready_flushes();
+                            return;
+                        }
                     }
                 }
                 if transient && chunk.retry_count < self.ctx.opts.max_chunk_retries {
@@ -966,6 +987,22 @@ impl StreamOwner {
             return;
         }
 
+        self.refuse_schema_for_good(
+            schema_id,
+            message,
+            format!("schema declaration refused: {message}"),
+            status_code,
+        );
+    }
+
+    /// Stops sending `schema_id` for good and resolves the queued chunks that use it.
+    fn refuse_schema_for_good(
+        &mut self,
+        schema_id: u32,
+        message: &str,
+        outcome_message: String,
+        status_code: Option<i32>,
+    ) {
         error!(
             stream_index = self.ctx.stream_index,
             schema_id,
@@ -982,10 +1019,87 @@ impl StreamOwner {
             Outcome::new(
                 V2StreamErrorKind::DeclarationRejected,
                 PointLoss::ServerRejected,
-                format!("schema declaration refused: {message}"),
+                outcome_message,
                 status_code,
             ),
         );
+    }
+
+    /// Takes the columns and points channel-writer named out of an invalid chunk and resends
+    /// the rest. Columns it rejected for an undeclared schema stay in the chunk and are declared
+    /// again; any other named column refuses its schema for good, since its later points would
+    /// fail the same way. Gives the chunk back when there is nothing to salvage.
+    fn salvage_invalid_chunk(
+        &mut self,
+        chunk_id: u64,
+        mut chunk: PreparedChunk,
+        details: &ErrorDetails,
+        message: &str,
+        status_code: Option<i32>,
+    ) -> Option<PreparedChunk> {
+        let undeclared: Vec<u32> = details
+            .undeclared_channels
+            .iter()
+            .filter_map(|index| chunk.schema_ids.get(*index).copied())
+            .collect();
+        if !undeclared.is_empty() {
+            if chunk.retry_count >= self.ctx.opts.max_chunk_retries {
+                return Some(chunk);
+            }
+            chunk.retry_count += 1;
+            if let Some(active) = self.active.as_mut() {
+                for schema_id in &undeclared {
+                    active.declared_schemas.remove(schema_id);
+                }
+            }
+        }
+        let carve = Carve {
+            columns: &details.chunk_channels() - &details.undeclared_channels,
+            points: details.chunk_points(),
+        };
+        let refused: Vec<u32> = carve
+            .columns
+            .iter()
+            .filter_map(|index| chunk.schema_ids.get(*index).copied())
+            .collect();
+        let (kept, taken) = match carve_chunk(chunk, &carve, &self.ctx.registry) {
+            Ok((kept, taken)) => (kept, Some(taken)),
+            Err(whole) if undeclared.is_empty() => return Some(whole),
+            Err(whole) => (Some(whole), None),
+        };
+        warn!(
+            stream_index = self.ctx.stream_index,
+            chunk_id,
+            refused_columns = refused.len(),
+            invalid_points = carve.points.values().map(BTreeSet::len).sum::<usize>(),
+            redeclared_columns = undeclared.len(),
+            status_message = %message,
+            "channel-writer rejected parts of a v2 chunk; resending the rest"
+        );
+        if let Some(taken) = taken {
+            self.queue_resolution(
+                chunk_id,
+                taken,
+                Outcome::new(
+                    V2StreamErrorKind::ServerRejected,
+                    PointLoss::ServerRejected,
+                    format!("chunk columns or points rejected: {message}"),
+                    status_code,
+                ),
+            );
+        }
+        for schema_id in refused {
+            self.refuse_schema_for_good(
+                schema_id,
+                message,
+                format!("channel refused: {message}"),
+                status_code,
+            );
+        }
+        if let Some(kept) = kept {
+            self.ready_chunks.push_front((chunk_id, kept));
+        }
+        None
     }
 
     /// Counts an auth failure (class 2), replaying while retries remain and resolving every

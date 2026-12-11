@@ -27,6 +27,7 @@ use nominal_api::tonic::nominal::channel_writer::v2::DoubleArray;
 use nominal_api::tonic::nominal::channel_writer::v2::DoubleArrays;
 use nominal_api::tonic::nominal::channel_writer::v2::Doubles;
 use nominal_api::tonic::nominal::channel_writer::v2::Ints;
+use nominal_api::tonic::nominal::channel_writer::v2::LogData;
 use nominal_api::tonic::nominal::channel_writer::v2::PointData;
 use nominal_api::tonic::nominal::channel_writer::v2::StringArray;
 use nominal_api::tonic::nominal::channel_writer::v2::StringArrays;
@@ -678,30 +679,52 @@ fn finish(
     }
 }
 
-/// Splits `chunk` into the columns not in `held_columns` and the columns in it, in that order.
-///
-/// A server that throttles a few columns of a chunk names them, so the rest can be sent at once.
-/// Gives the chunk back unchanged when it does not decode or when either part would be empty.
-/// The permit is divided so each part's permit equals its `encoded_bytes`.
-pub(crate) fn split_columns(
-    chunk: PreparedChunk,
-    held_columns: &BTreeSet<usize>,
-    registry: &PoolSchemaRegistry,
-) -> Result<(PreparedChunk, PreparedChunk), PreparedChunk> {
-    split_columns_with(chunk, held_columns, |id| registry.get_descriptor(id))
+/// The columns and points of a chunk that the server named.
+#[derive(Debug, Default)]
+pub(crate) struct Carve {
+    pub columns: BTreeSet<usize>,
+    /// Point indexes per column.
+    pub points: BTreeMap<usize, BTreeSet<usize>>,
 }
 
-fn split_columns_with(
+/// Splits `chunk` into what stays and what `carve` takes out, in that order.
+///
+/// The part that stays is `None` when `carve` takes everything. Gives the chunk back unchanged
+/// when it does not decode or when `carve` names nothing in it. The permit is divided so each
+/// part's permit equals its `encoded_bytes`.
+pub(crate) fn carve_chunk(
     chunk: PreparedChunk,
-    held_columns: &BTreeSet<usize>,
+    carve: &Carve,
+    registry: &PoolSchemaRegistry,
+) -> Result<(Option<PreparedChunk>, PreparedChunk), PreparedChunk> {
+    carve_chunk_with(chunk, carve, |id| registry.get_descriptor(id))
+}
+
+fn carve_chunk_with(
+    chunk: PreparedChunk,
+    carve: &Carve,
     describe: impl Fn(u32) -> Option<ChannelDescriptor>,
-) -> Result<(PreparedChunk, PreparedChunk), PreparedChunk> {
+) -> Result<(Option<PreparedChunk>, PreparedChunk), PreparedChunk> {
     let Ok(decoded) = WriteChunk::decode(chunk.encoded_chunk.as_ref()) else {
         return Err(chunk);
     };
-    let column_count = decoded.channels.len();
-    let held_count = held_columns.range(..column_count).count();
-    if held_count == 0 || held_count == column_count {
+    let mut kept = Vec::new();
+    let mut taken = Vec::new();
+    for (index, column) in decoded.channels.into_iter().enumerate() {
+        if carve.columns.contains(&index) {
+            taken.push(column);
+            continue;
+        }
+        match carve.points.get(&index) {
+            Some(points) => {
+                let (stays, goes) = split_points(column, points);
+                kept.extend(stays);
+                taken.extend(goes);
+            }
+            None => kept.push(column),
+        }
+    }
+    if taken.is_empty() {
         return Err(chunk);
     }
     let PreparedChunk {
@@ -709,22 +732,113 @@ fn split_columns_with(
         retry_count,
         ..
     } = chunk;
-    let (held, sent): (Vec<_>, Vec<_>) = decoded
-        .channels
+
+    let taken = draft_of(taken);
+    let mut taken_permit = permit.split_off(taken.encoded_bytes);
+    taken_permit.adjust(taken.encoded_bytes);
+    let mut taken = finish(taken, taken_permit, &describe);
+    taken.retry_count = retry_count;
+
+    let kept = (!kept.is_empty()).then(|| {
+        let kept = draft_of(kept);
+        permit.adjust(kept.encoded_bytes);
+        let mut kept = finish(kept, permit, &describe);
+        kept.retry_count = retry_count;
+        kept
+    });
+    Ok((kept, taken))
+}
+
+/// Splits one column into the points not in `points` and the points in it. Either side is
+/// `None` when it has no points.
+fn split_points(
+    column: ChannelData,
+    points: &BTreeSet<usize>,
+) -> (Option<ChannelData>, Option<ChannelData>) {
+    let schema_id = column.schema_id;
+    let (stays, goes) = match column.data {
+        Some(channel_data::Data::Points(data)) => {
+            let timestamps = data
+                .axes
+                .and_then(|axes| axes.domain)
+                .map(|axis_values::Domain::Time(time)| time.timestamps)
+                .unwrap_or_default();
+            let (stay_times, go_times) = partition_by_index(timestamps, points);
+            let (stay_values, go_values) = match data.values.and_then(|v| v.values) {
+                Some(values) => {
+                    let (stays, goes) = split_values(values, points);
+                    (Some(stays), Some(goes))
+                }
+                None => (None, None),
+            };
+            (
+                (!stay_times.is_empty()).then(|| time_points(stay_times, stay_values)),
+                (!go_times.is_empty()).then(|| time_points(go_times, go_values)),
+            )
+        }
+        Some(channel_data::Data::Logs(data)) => {
+            let timestamps = data.timestamps.map(|t| t.timestamps).unwrap_or_default();
+            let (stay_times, go_times) = partition_by_index(timestamps, points);
+            let (stay_logs, go_logs) = partition_by_index(data.logs, points);
+            let logs = |timestamps: Vec<Timestamp>, logs| {
+                (!timestamps.is_empty()).then_some(channel_data::Data::Logs(LogData {
+                    timestamps: Some(TimeAxisValues { timestamps }),
+                    logs,
+                }))
+            };
+            (logs(stay_times, stay_logs), logs(go_times, go_logs))
+        }
+        None => (None, None),
+    };
+    let column = |data| ChannelData {
+        schema_id,
+        data: Some(data),
+    };
+    (stays.map(column), goes.map(column))
+}
+
+fn time_points(timestamps: Vec<Timestamp>, values: Option<values::Values>) -> channel_data::Data {
+    channel_data::Data::Points(PointData {
+        axes: Some(AxisValues {
+            domain: Some(axis_values::Domain::Time(TimeAxisValues { timestamps })),
+        }),
+        values: Some(Values { values }),
+    })
+}
+
+fn split_values(
+    values: values::Values,
+    points: &BTreeSet<usize>,
+) -> (values::Values, values::Values) {
+    macro_rules! split {
+        ($variant:ident, $field:ident, $wrapped:expr) => {{
+            let (stays, goes) = partition_by_index($wrapped.$field, points);
+            (
+                values::Values::$variant($variant { $field: stays }),
+                values::Values::$variant($variant { $field: goes }),
+            )
+        }};
+    }
+    match values {
+        values::Values::Doubles(v) => split!(Doubles, values, v),
+        values::Values::Strings(v) => split!(Strings, values, v),
+        values::Values::Ints(v) => split!(Ints, values, v),
+        values::Values::Uint64s(v) => split!(Uint64s, values, v),
+        values::Values::DoubleArrays(v) => split!(DoubleArrays, arrays, v),
+        values::Values::StringArrays(v) => split!(StringArrays, arrays, v),
+        values::Values::Structs(v) => split!(Structs, values, v),
+    }
+}
+
+fn partition_by_index<T>(items: Vec<T>, indexes: &BTreeSet<usize>) -> (Vec<T>, Vec<T>) {
+    let (goes, stays): (Vec<_>, Vec<_>) = items
         .into_iter()
         .enumerate()
-        .partition(|(index, _)| held_columns.contains(index));
-    let sent = draft_of(sent.into_iter().map(|(_, column)| column).collect());
-    let held = draft_of(held.into_iter().map(|(_, column)| column).collect());
-
-    let mut held_permit = permit.split_off(held.encoded_bytes);
-    held_permit.adjust(held.encoded_bytes);
-    permit.adjust(sent.encoded_bytes);
-    let mut sent = finish(sent, permit, &describe);
-    let mut held = finish(held, held_permit, &describe);
-    sent.retry_count = retry_count;
-    held.retry_count = retry_count;
-    Ok((sent, held))
+        .partition(|(index, _)| indexes.contains(index));
+    (
+        stays.into_iter().map(|(_, item)| item).collect(),
+        goes.into_iter().map(|(_, item)| item).collect(),
+    )
 }
 
 fn draft_of(channels: Vec<ChannelData>) -> Draft {
@@ -1251,7 +1365,7 @@ mod tests {
     }
 
     #[test]
-    fn split_columns_separates_held_columns_and_divides_the_permit() {
+    fn carve_separates_named_columns_and_divides_the_permit() {
         let mut columns = BTreeMap::new();
         columns.insert(1, ColumnarPoints::from_points_type(doubles(3)).unwrap());
         columns.insert(2, ColumnarPoints::from_points_type(strings(2, 4)).unwrap());
@@ -1260,7 +1374,12 @@ mod tests {
         let mut chunk = chunks.pop().unwrap();
         chunk.retry_count = 2;
 
-        let (sent, held) = split_columns_with(chunk, &BTreeSet::from([1]), describe).unwrap();
+        let carve = Carve {
+            columns: BTreeSet::from([1]),
+            ..Carve::default()
+        };
+        let (sent, held) = carve_chunk_with(chunk, &carve, describe).unwrap();
+        let sent = sent.unwrap();
 
         assert_eq!(sent.schema_ids, vec![1, 3]);
         assert_eq!(sent.point_count, 8);
@@ -1282,16 +1401,74 @@ mod tests {
     }
 
     #[test]
-    fn split_columns_returns_the_chunk_when_every_column_or_none_is_held() {
+    fn carve_takes_named_points_and_keeps_the_rest_of_their_column() {
+        let mut columns = BTreeMap::new();
+        columns.insert(1, ColumnarPoints::from_points_type(doubles(4)).unwrap());
+        columns.insert(2, ColumnarPoints::from_points_type(strings(2, 4)).unwrap());
+        let (budget, mut chunks) = build(columns, 1 << 20);
+        let chunk = chunks.pop().unwrap();
+        let original = chunk.decode_chunk();
+
+        let carve = Carve {
+            points: BTreeMap::from([(0, BTreeSet::from([1, 3]))]),
+            ..Carve::default()
+        };
+        let (kept, taken) = carve_chunk_with(chunk, &carve, describe).unwrap();
+        let kept = kept.unwrap();
+
+        assert_eq!(kept.schema_ids, vec![1, 2]);
+        assert_eq!(kept.point_count, 4);
+        assert_eq!(taken.schema_ids, vec![1]);
+        assert_eq!(taken.point_count, 2);
+        let original_times = timestamps_of(point_data(&original.channels[0]));
+        let kept_chunk = kept.decode_chunk();
+        let taken_chunk = taken.decode_chunk();
+        assert_eq!(
+            timestamps_of(point_data(&kept_chunk.channels[0])),
+            &[original_times[0], original_times[2]]
+        );
+        assert_eq!(
+            timestamps_of(point_data(&taken_chunk.channels[0])),
+            &[original_times[1], original_times[3]]
+        );
+        assert_eq!(kept_chunk.channels[1], original.channels[1]);
+        assert_eq!(
+            budget.used_bytes(),
+            kept.encoded_bytes + taken.encoded_bytes
+        );
+    }
+
+    #[test]
+    fn carve_of_every_column_leaves_nothing_and_releases_the_rest_of_the_permit() {
         let mut columns = BTreeMap::new();
         columns.insert(1, ColumnarPoints::from_points_type(doubles(3)).unwrap());
         columns.insert(2, ColumnarPoints::from_points_type(doubles(3)).unwrap());
+        let (budget, mut chunks) = build(columns, 1 << 20);
+        let chunk = chunks.pop().unwrap();
+
+        let carve = Carve {
+            columns: BTreeSet::from([0, 1]),
+            ..Carve::default()
+        };
+        let (kept, taken) = carve_chunk_with(chunk, &carve, describe).unwrap();
+        assert!(kept.is_none());
+        assert_eq!(taken.schema_ids, vec![1, 2]);
+        assert_eq!(budget.used_bytes(), taken.encoded_bytes);
+    }
+
+    #[test]
+    fn carve_naming_nothing_in_the_chunk_gives_it_back() {
+        let mut columns = BTreeMap::new();
+        columns.insert(1, ColumnarPoints::from_points_type(doubles(3)).unwrap());
         let (_budget, mut chunks) = build(columns, 1 << 20);
         let chunk = chunks.pop().unwrap();
 
-        let chunk = split_columns_with(chunk, &BTreeSet::from([0, 1]), describe).unwrap_err();
-        let chunk = split_columns_with(chunk, &BTreeSet::from([7]), describe).unwrap_err();
-        assert_eq!(chunk.schema_ids, vec![1, 2]);
+        let carve = Carve {
+            columns: BTreeSet::from([7]),
+            points: BTreeMap::from([(0, BTreeSet::from([9]))]),
+        };
+        let chunk = carve_chunk_with(chunk, &carve, describe).unwrap_err();
+        assert_eq!(chunk.schema_ids, vec![1]);
     }
 
     #[test]

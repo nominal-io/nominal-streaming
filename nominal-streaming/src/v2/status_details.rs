@@ -5,6 +5,7 @@
 //! from `WriteStreamRequest`). Clients switch on these, never on the message text. Servers that
 //! predate the enriched contract send none of them, so every field here is optional.
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::time::Duration;
@@ -22,6 +23,9 @@ const CHANNEL_WRITER_REASON_PREFIX: &str = "NOMINAL_CHANNEL_WRITER_ERROR_";
 
 /// `ErrorInfo.metadata` key naming which limit a `THROTTLED` error hit.
 const LIMIT_METADATA_KEY: &str = "limit";
+
+/// `FieldViolation.reason` suffix for a column whose schema the call has not declared.
+const SCHEMA_NOT_DECLARED_REASON: &str = "SCHEMA_NOT_DECLARED";
 
 #[derive(Clone, PartialEq, Message)]
 struct ErrorInfoProto {
@@ -115,10 +119,9 @@ impl ViolationTarget {
         }
         let rest = field.strip_prefix("chunk.channels[")?;
         let (channel, tail) = leading_index(rest)?;
-        if tail.is_empty() {
+        let Some(open) = tail.rfind('[') else {
             return Some(Self::ChunkChannel(channel));
-        }
-        let open = tail.rfind('[')?;
+        };
         let (point, end) = leading_index(&tail[open + 1..])?;
         end.is_empty()
             .then_some(Self::ChunkPoint { channel, point })
@@ -140,6 +143,8 @@ pub(crate) struct ErrorDetails {
     pub metadata: HashMap<String, String>,
     pub retry_delay: Option<Duration>,
     pub violations: Vec<ViolationTarget>,
+    /// Columns the server rejected because the call never declared their schema.
+    pub undeclared_channels: BTreeSet<usize>,
 }
 
 impl ErrorDetails {
@@ -175,6 +180,17 @@ impl ErrorDetails {
             .collect()
     }
 
+    /// Point indexes the violations name, per column.
+    pub(crate) fn chunk_points(&self) -> BTreeMap<usize, BTreeSet<usize>> {
+        let mut points: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+        for target in &self.violations {
+            if let ViolationTarget::ChunkPoint { channel, point } = target {
+                points.entry(*channel).or_default().insert(*point);
+            }
+        }
+        points
+    }
+
     fn absorb(&mut self, any: &Any) {
         match any.type_url.as_str() {
             ERROR_INFO_TYPE_URL => {
@@ -194,11 +210,17 @@ impl ErrorDetails {
             }
             BAD_REQUEST_TYPE_URL => {
                 if let Ok(bad) = BadRequestProto::decode(any.value.as_slice()) {
-                    self.violations.extend(
-                        bad.field_violations
-                            .iter()
-                            .filter_map(|v| ViolationTarget::parse(&v.field)),
-                    );
+                    for violation in &bad.field_violations {
+                        let Some(target) = ViolationTarget::parse(&violation.field) else {
+                            continue;
+                        };
+                        if let ViolationTarget::ChunkChannel(index) = target {
+                            if violation.reason.ends_with(SCHEMA_NOT_DECLARED_REASON) {
+                                self.undeclared_channels.insert(index);
+                            }
+                        }
+                        self.violations.push(target);
+                    }
                 }
             }
             _ => {}
@@ -245,13 +267,20 @@ pub(crate) fn retry_info(delay: Duration) -> Any {
 
 #[cfg(test)]
 pub(crate) fn bad_request(fields: &[&str]) -> Any {
+    let without_reasons: Vec<(&str, &str)> = fields.iter().map(|field| (*field, "")).collect();
+    bad_request_with_reasons(&without_reasons)
+}
+
+#[cfg(test)]
+pub(crate) fn bad_request_with_reasons(violations: &[(&str, &str)]) -> Any {
     any(
         BAD_REQUEST_TYPE_URL,
         &BadRequestProto {
-            field_violations: fields
+            field_violations: violations
                 .iter()
-                .map(|field| FieldViolationProto {
+                .map(|(field, reason)| FieldViolationProto {
                     field: field.to_string(),
+                    reason: reason.to_string(),
                     ..Default::default()
                 })
                 .collect(),
@@ -325,6 +354,7 @@ mod tests {
             "chunk.channels[2].points.axes.time.timestamps[40]",
             "chunk.channels[5].logs.timestamps.timestamps[0]",
             "chunk.channels[6].points.values.structs.values[9]",
+            "chunk.channels[8].schema_id",
             "sequence_number",
             "chunk.channels[x]",
         ])]));
@@ -345,7 +375,20 @@ mod tests {
                     channel: 6,
                     point: 9
                 },
+                ViolationTarget::ChunkChannel(8),
             ]
         );
+        assert_eq!(details.chunk_channels(), BTreeSet::from([8, 17]));
+        assert_eq!(details.chunk_points()[&2], BTreeSet::from([40]));
+    }
+
+    #[test]
+    fn marks_columns_rejected_for_an_undeclared_schema() {
+        let details = ErrorDetails::from_rpc_status(&status(vec![bad_request_with_reasons(&[
+            ("chunk.channels[0]", "CHANNEL_TYPE_MISMATCH"),
+            ("chunk.channels[4]", "SCHEMA_NOT_DECLARED"),
+        ])]));
+        assert_eq!(details.chunk_channels(), BTreeSet::from([0, 4]));
+        assert_eq!(details.undeclared_channels, BTreeSet::from([4]));
     }
 }
