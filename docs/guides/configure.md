@@ -173,12 +173,13 @@ Closing no longer waits forever on a dead server: it waits at most `close_timeou
 
 Channel-writer explains its errors with a reason, the parts of the request at fault and a retry delay. The client acts on them as follows. Servers that send none of these fall back to handling by status code.
 
-- **Throttling** waits the server's retry delay plus jitter, or the client's own backoff without one. When the server names the channels it throttled, such as new channels past the creation limit, only those wait and the rest of the chunk is sent at once.
+- **Throttling** waits the server's retry delay plus jitter, or the client's own backoff without one. This includes a stream refused at open because the server is at its concurrency cap. When the server names the channels it throttled, such as new channels past the creation limit, only those wait and the rest of the chunk is sent at once. Throttled channels that exceed the limit on their own are resent in halves.
 - **Invalid columns or points** that the server names are dropped and the rest of the chunk is resent. A rejected column's channel is refused for good. A column rejected because its schema was not declared is declared again and resent.
+- **A chunk that fails validation** ends the stream. When the server names the columns or points at fault, only those are dropped and the rest of the chunk is replayed on the next stream. Otherwise the whole chunk is dropped.
 - **No write access to the dataset** fails every outstanding chunk at once instead of retrying.
 - **Stream lifetime expiry** reconnects at once.
-- **Limits**: the stream's response headers lower `max_chunk_bytes` and the 8 MiB schema budget to the server's. A stream whose schema budget is full moves channels it has not declared yet to another stream, along with their queued points.
-- **A message too large** for the server is split in half and resent, and later chunks are smaller. Only a single point that is too large is dropped.
+- **A full schema budget** (8 MiB per stream by default) moves channels the stream has not declared yet to another stream, along with their queued points.
+- **A message too large** for the server is split in half and resent, and later chunks are smaller. Only a single point that is too large is dropped. A `RESOURCE_EXHAUSTED` with no reason and no size wording is treated as a dropped connection and replayed whole.
 
 ### Errors and metrics (v2-grpc)
 

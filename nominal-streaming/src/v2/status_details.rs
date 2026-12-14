@@ -4,6 +4,9 @@
 //! (how long to wait) and a `BadRequest` (one field violation per bad entry, addressed by a path
 //! from `WriteStreamRequest`). Clients switch on these, never on the message text. Servers that
 //! predate the enriched contract send none of them, so every field here is optional.
+//!
+//! A request that fails its `buf.validate` rules ends the stream with `INVALID_ARGUMENT` and a
+//! `buf.validate.Violations` whose field paths address entries the same way.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -17,12 +20,15 @@ use prost::Message;
 const ERROR_INFO_TYPE_URL: &str = "type.googleapis.com/google.rpc.ErrorInfo";
 const RETRY_INFO_TYPE_URL: &str = "type.googleapis.com/google.rpc.RetryInfo";
 const BAD_REQUEST_TYPE_URL: &str = "type.googleapis.com/google.rpc.BadRequest";
+const VALIDATION_VIOLATIONS_TYPE_URL: &str = "type.googleapis.com/buf.validate.Violations";
 
 const CHANNEL_WRITER_DOMAIN: &str = "nominal.channel_writer.v2";
 const CHANNEL_WRITER_REASON_PREFIX: &str = "NOMINAL_CHANNEL_WRITER_ERROR_";
 
 /// `ErrorInfo.metadata` key naming which limit a `THROTTLED` error hit.
 const LIMIT_METADATA_KEY: &str = "limit";
+/// The `THROTTLED` limit on how many new channel names an organization may create.
+pub(crate) const NEW_CHANNEL_CREATION_LIMIT: &str = "NEW_CHANNEL_CREATION";
 
 /// `SCHEMA_LIMIT_EXCEEDED` metadata: the stream's schema byte budget.
 pub(crate) const MAX_SCHEMA_BYTES_METADATA_KEY: &str = "maxSchemaBytes";
@@ -72,6 +78,51 @@ struct BadRequestProto {
     field_violations: Vec<FieldViolationProto>,
 }
 
+#[derive(Clone, PartialEq, Message)]
+struct ValidationViolationsProto {
+    #[prost(message, repeated, tag = "1")]
+    violations: Vec<ValidationViolationProto>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct ValidationViolationProto {
+    #[prost(message, optional, tag = "5")]
+    field: Option<FieldPathProto>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct FieldPathProto {
+    #[prost(message, repeated, tag = "1")]
+    elements: Vec<FieldPathElementProto>,
+}
+
+/// Only the subscript that indexes a repeated field is kept; map keys are not needed to find a
+/// column or point.
+#[derive(Clone, PartialEq, Message)]
+struct FieldPathElementProto {
+    #[prost(string, optional, tag = "2")]
+    field_name: Option<String>,
+    #[prost(uint64, optional, tag = "6")]
+    index: Option<u64>,
+}
+
+impl FieldPathProto {
+    /// Renders the path the way `BadRequest` fields are written, such as `chunk.channels[3]`.
+    fn dotted(&self) -> String {
+        let mut path = String::new();
+        for element in &self.elements {
+            if !path.is_empty() {
+                path.push('.');
+            }
+            path.push_str(element.field_name.as_deref().unwrap_or_default());
+            if let Some(index) = element.index {
+                path.push_str(&format!("[{index}]"));
+            }
+        }
+        path
+    }
+}
+
 /// Channel-writer's stable error reasons that change what the client does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Reason {
@@ -108,28 +159,28 @@ impl Reason {
 /// The part of a request a `BadRequest` field violation points at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ViolationTarget {
-    /// `declare_schemas.schemas[i]`.
+    /// `declare_schemas.schemas[i]`, or a field inside it.
     DeclaredSchema(usize),
-    /// `chunk.channels[i]`: the whole column.
+    /// `chunk.channels[i]`, or a field of it that no point index narrows: the whole column.
     ChunkChannel(usize),
-    /// A single point `j` of column `i`, such as `chunk.channels[i].points.axes.time.timestamps[j]`.
+    /// Point `j` of column `i`: the first index under the column, as in
+    /// `chunk.channels[i].points.axes.time.timestamps[j]` or `chunk.channels[i].logs.logs[j].args`.
     ChunkPoint { channel: usize, point: usize },
 }
 
 impl ViolationTarget {
     fn parse(field: &str) -> Option<Self> {
         if let Some(rest) = field.strip_prefix("declare_schemas.schemas[") {
-            let (index, tail) = leading_index(rest)?;
-            return tail.is_empty().then_some(Self::DeclaredSchema(index));
+            let (index, _) = leading_index(rest)?;
+            return Some(Self::DeclaredSchema(index));
         }
         let rest = field.strip_prefix("chunk.channels[")?;
         let (channel, tail) = leading_index(rest)?;
-        let Some(open) = tail.rfind('[') else {
+        let Some(open) = tail.find('[') else {
             return Some(Self::ChunkChannel(channel));
         };
-        let (point, end) = leading_index(&tail[open + 1..])?;
-        end.is_empty()
-            .then_some(Self::ChunkPoint { channel, point })
+        let (point, _) = leading_index(&tail[open + 1..])?;
+        Some(Self::ChunkPoint { channel, point })
     }
 }
 
@@ -148,6 +199,9 @@ pub(crate) struct ErrorDetails {
     pub metadata: HashMap<String, String>,
     pub retry_delay: Option<Duration>,
     pub violations: Vec<ViolationTarget>,
+    /// Violations whose field this client cannot map to a schema, column or point, such as
+    /// `sequence_number`.
+    pub unattributed_violations: usize,
     /// Columns the server rejected because the call never declared their schema.
     pub undeclared_channels: BTreeSet<usize>,
 }
@@ -196,11 +250,25 @@ impl ErrorDetails {
         points
     }
 
+    fn target_of(&mut self, field: &str) -> Option<ViolationTarget> {
+        let target = ViolationTarget::parse(field);
+        if target.is_none() {
+            self.unattributed_violations += 1;
+        }
+        target
+    }
+
     fn absorb(&mut self, any: &Any) {
         match any.type_url.as_str() {
             ERROR_INFO_TYPE_URL => {
-                if let Ok(info) = ErrorInfoProto::decode(any.value.as_slice()) {
-                    self.reason = Some(Reason::parse(&info));
+                let Ok(info) = ErrorInfoProto::decode(any.value.as_slice()) else {
+                    return;
+                };
+                let reason = Reason::parse(&info);
+                let keeps_channel_writer_reason =
+                    self.reason.is_some_and(|known| known != Reason::Other);
+                if reason != Reason::Other || !keeps_channel_writer_reason {
+                    self.reason = Some(reason);
                     self.metadata = info.metadata;
                 }
             }
@@ -216,7 +284,7 @@ impl ErrorDetails {
             BAD_REQUEST_TYPE_URL => {
                 if let Ok(bad) = BadRequestProto::decode(any.value.as_slice()) {
                     for violation in &bad.field_violations {
-                        let Some(target) = ViolationTarget::parse(&violation.field) else {
+                        let Some(target) = self.target_of(&violation.field) else {
                             continue;
                         };
                         if let ViolationTarget::ChunkChannel(index) = target {
@@ -225,6 +293,20 @@ impl ErrorDetails {
                             }
                         }
                         self.violations.push(target);
+                    }
+                }
+            }
+            VALIDATION_VIOLATIONS_TYPE_URL => {
+                if let Ok(validation) = ValidationViolationsProto::decode(any.value.as_slice()) {
+                    for violation in &validation.violations {
+                        let field = violation
+                            .field
+                            .as_ref()
+                            .map(FieldPathProto::dotted)
+                            .unwrap_or_default();
+                        if let Some(target) = self.target_of(&field) {
+                            self.violations.push(target);
+                        }
                     }
                 }
             }
@@ -287,6 +369,31 @@ pub(crate) fn bad_request_with_reasons(violations: &[(&str, &str)]) -> Any {
                     field: field.to_string(),
                     reason: reason.to_string(),
                     ..Default::default()
+                })
+                .collect(),
+        },
+    )
+}
+
+/// A `buf.validate.Violations` with one violation per path, each element a field name and
+/// an optional index.
+#[cfg(test)]
+pub(crate) fn validation_violations(paths: &[&[(&str, Option<u64>)]]) -> Any {
+    any(
+        VALIDATION_VIOLATIONS_TYPE_URL,
+        &ValidationViolationsProto {
+            violations: paths
+                .iter()
+                .map(|path| ValidationViolationProto {
+                    field: Some(FieldPathProto {
+                        elements: path
+                            .iter()
+                            .map(|(name, index)| FieldPathElementProto {
+                                field_name: Some(name.to_string()),
+                                index: *index,
+                            })
+                            .collect(),
+                    }),
                 })
                 .collect(),
         },
@@ -360,6 +467,8 @@ mod tests {
             "chunk.channels[5].logs.timestamps.timestamps[0]",
             "chunk.channels[6].points.values.structs.values[9]",
             "chunk.channels[8].schema_id",
+            "chunk.channels[9].logs.logs[3].args",
+            "declare_schemas.schemas[4].name",
             "sequence_number",
             "chunk.channels[x]",
         ])]));
@@ -381,8 +490,14 @@ mod tests {
                     point: 9
                 },
                 ViolationTarget::ChunkChannel(8),
+                ViolationTarget::ChunkPoint {
+                    channel: 9,
+                    point: 3
+                },
+                ViolationTarget::DeclaredSchema(4),
             ]
         );
+        assert_eq!(details.unattributed_violations, 2);
         assert_eq!(details.chunk_channels(), BTreeSet::from([8, 17]));
         assert_eq!(details.chunk_points()[&2], BTreeSet::from([40]));
     }
@@ -395,5 +510,58 @@ mod tests {
         ])]));
         assert_eq!(details.chunk_channels(), BTreeSet::from([0, 4]));
         assert_eq!(details.undeclared_channels, BTreeSet::from([4]));
+    }
+
+    #[test]
+    fn reads_validation_violation_paths_like_bad_request_fields() {
+        let details = ErrorDetails::from_rpc_status(&status(vec![validation_violations(&[
+            &[
+                ("chunk", None),
+                ("channels", Some(2)),
+                ("points", None),
+                ("values", None),
+                ("strings", None),
+                ("values", Some(7)),
+            ],
+            &[("chunk", None), ("channels", Some(5)), ("points", None)],
+            &[("chunk", None), ("channels", None)],
+        ])]));
+        assert_eq!(
+            details.violations,
+            vec![
+                ViolationTarget::ChunkPoint {
+                    channel: 2,
+                    point: 7
+                },
+                ViolationTarget::ChunkChannel(5),
+            ]
+        );
+        assert_eq!(details.unattributed_violations, 1);
+    }
+
+    #[test]
+    fn a_channel_writer_reason_outranks_other_error_infos() {
+        let conjure_error = any(
+            ERROR_INFO_TYPE_URL,
+            &ErrorInfoProto {
+                reason: "Default:Throttle".to_string(),
+                domain: "Default".to_string(),
+                metadata: HashMap::new(),
+            },
+        );
+        for details in [
+            vec![
+                conjure_error.clone(),
+                error_info("THROTTLED", &[("limit", "INGEST_BACKPRESSURE")]),
+            ],
+            vec![
+                error_info("THROTTLED", &[("limit", "INGEST_BACKPRESSURE")]),
+                conjure_error.clone(),
+            ],
+        ] {
+            let details = ErrorDetails::from_rpc_status(&status(details));
+            assert_eq!(details.reason, Some(Reason::Throttled));
+            assert_eq!(details.limit(), Some("INGEST_BACKPRESSURE"));
+        }
     }
 }

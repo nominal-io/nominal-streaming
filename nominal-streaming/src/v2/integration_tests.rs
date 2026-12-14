@@ -86,8 +86,10 @@ enum MockAction {
     /// End the stream immediately with oversized-message `RESOURCE_EXHAUSTED`.
     EndOversized,
     /// End the stream with a `RESOURCE_EXHAUSTED` that carries neither details nor the gRPC
-    /// size wording, as the transport sends for an oversized message.
+    /// size wording, as the transport sends for an oversized message or a keepalive `GOAWAY`.
     EndResourceExhaustedBare,
+    /// End the stream with this status.
+    EndWithStatus(Status),
     /// Return a per-message `Rejected` response and keep the stream open.
     Reject { code: i32, message: String },
     /// Like [`Self::Reject`], with `google.rpc.Status` details attached.
@@ -133,12 +135,8 @@ struct MockServerState {
     refused_channels: Mutex<HashSet<String>>,
     /// Chunks containing any of these channels are never answered (the call hangs).
     hang_channels: Mutex<HashSet<String>>,
-    /// Response headers sent on every accepted stream.
-    response_headers: Mutex<Vec<(&'static str, String)>>,
     /// The next declarations are rejected with these details, one each.
     declaration_rejections: Mutex<VecDeque<DeclarationRejection>>,
-    /// Encoded size of every chunk request received.
-    chunk_request_bytes: Mutex<Vec<usize>>,
 }
 
 #[derive(Debug)]
@@ -226,7 +224,6 @@ impl StreamingService<WriteStreamRequest> for WriteStreamHandler {
                 return Err(err);
             }
 
-            let response_headers = state.response_headers.lock().clone();
             let mut inbound = request.into_inner();
             let (tx, rx) = mpsc::channel::<Result<WriteStreamResponse, Status>>(16);
 
@@ -306,10 +303,6 @@ impl StreamingService<WriteStreamRequest> for WriteStreamHandler {
                         }
                         Some(WsRequest::Chunk(chunk)) => {
                             state.chunks_received.fetch_add(1, Ordering::SeqCst);
-                            state
-                                .chunk_request_bytes
-                                .lock()
-                                .push(prost::Message::encoded_len(&chunk));
                             let hangs = {
                                 let hang_channels = state.hang_channels.lock();
                                 chunk.channels.iter().any(|ch| {
@@ -358,6 +351,10 @@ impl StreamingService<WriteStreamRequest> for WriteStreamHandler {
                                 }
                                 MockAction::EndResourceExhaustedBare => {
                                     let _ = tx.send(Err(Status::resource_exhausted(""))).await;
+                                    return;
+                                }
+                                MockAction::EndWithStatus(status) => {
+                                    let _ = tx.send(Err(status)).await;
                                     return;
                                 }
                                 MockAction::EndUnauthenticated => {
@@ -519,13 +516,7 @@ impl StreamingService<WriteStreamRequest> for WriteStreamHandler {
                 }
             });
 
-            let mut response = tonic::Response::new(ReceiverStream::new(rx));
-            for (name, value) in response_headers {
-                if let Ok(value) = value.parse() {
-                    response.metadata_mut().insert(name, value);
-                }
-            }
-            Ok(response)
+            Ok(tonic::Response::new(ReceiverStream::new(rx)))
         })
     }
 }
@@ -981,6 +972,47 @@ async fn v2_drops_head_on_invalid_argument_and_replays_rest() {
                 && e.total_affected_points() > 0),
         "expected StreamValidationHeadDropped in {errors:?}"
     );
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_points_failing_validation_are_dropped_and_the_rest_of_the_head_replayed() {
+    let (base_url, state, server) = start_mock_server().await;
+    state.push_chunk_actions([MockAction::EndWithStatus(status_with_details(
+        Code::InvalidArgument,
+        vec![status_details::validation_violations(&[&[
+            ("chunk", None),
+            ("channels", Some(1)),
+            ("points", None),
+            ("values", None),
+            ("strings", None),
+            ("values", Some(0)),
+        ]])],
+    ))]);
+    let listener = RecordingListener::new();
+    let stream = build_v2_stream(&base_url, fast_retry_opts(), Arc::clone(&listener));
+
+    stream
+        .double_writer(ChannelDescriptor::new("good"))
+        .push(Duration::from_secs(BASE_SECS), 1.0);
+    {
+        let mut writer = stream.double_writer(ChannelDescriptor::new("partly_bad"));
+        writer.push(Duration::from_secs(BASE_SECS), 2.0);
+        writer.push(Duration::from_secs(BASE_SECS + 1), 3.0);
+    }
+    stream.flush_async().await;
+
+    assert_eq!(state.recorded_doubles_for("good"), vec![1.0]);
+    assert_eq!(state.recorded_doubles_for("partly_bad"), vec![3.0]);
+    let metrics = stream.v2_metrics().unwrap();
+    assert_eq!(metrics.points_acked, 2);
+    assert_eq!(metrics.points_rejected, 1);
+    assert!(listener
+        .errors()
+        .iter()
+        .any(|e| e.kind == V2StreamErrorKind::StreamValidationHeadDropped
+            && e.total_affected_points() == 1));
+    drop(stream);
     server.abort();
 }
 
@@ -1604,6 +1636,39 @@ async fn v2_throttled_columns_are_held_while_the_rest_of_the_chunk_is_sent() {
     server.abort();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_columns_over_the_new_channel_limit_alone_are_held_in_halves() {
+    let (base_url, state, server) = start_mock_server().await;
+    let over_the_limit_alone = MockAction::RejectWithDetails {
+        code: Code::ResourceExhausted,
+        details: vec![
+            status_details::error_info("THROTTLED", &[("limit", "NEW_CHANNEL_CREATION")]),
+            status_details::bad_request(&[
+                "chunk.channels[0]",
+                "chunk.channels[1]",
+                "chunk.channels[2]",
+                "chunk.channels[3]",
+            ]),
+        ],
+    };
+    state.push_chunk_actions([over_the_limit_alone]);
+    let stream = build_v2_stream(&base_url, fast_retry_opts(), RecordingListener::new());
+
+    for (index, name) in ["a", "b", "c", "d"].into_iter().enumerate() {
+        stream
+            .double_writer(ChannelDescriptor::new(name))
+            .push(Duration::from_secs(BASE_SECS), index as f64);
+    }
+    stream.flush_async().await;
+
+    for (index, name) in ["a", "b", "c", "d"].into_iter().enumerate() {
+        assert_eq!(state.recorded_doubles_for(name), vec![index as f64]);
+    }
+    assert_eq!(state.chunks_received.load(Ordering::SeqCst), 3);
+    drop(stream);
+    server.abort();
+}
+
 fn declarations_of(state: &MockServerState, channel: &str) -> usize {
     state
         .declarations
@@ -1699,18 +1764,6 @@ async fn v2_column_rejected_as_undeclared_is_declared_again_and_resent() {
     server.abort();
 }
 
-const NEW_SERVER_HEADERS: [(&str, &str); 2] = [
-    ("x-nominal-max-message-bytes", "52428800"),
-    ("x-nominal-max-schema-bytes", "8388608"),
-];
-
-fn advertise_limits(state: &MockServerState, headers: &[(&'static str, &str)]) {
-    *state.response_headers.lock() = headers
-        .iter()
-        .map(|(name, value)| (*name, value.to_string()))
-        .collect();
-}
-
 async fn wait_for_doubles(state: &MockServerState, channel: &str, expected: &[f64]) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while state.recorded_doubles_for(channel) != expected {
@@ -1724,66 +1777,7 @@ async fn wait_for_doubles(state: &MockServerState, channel: &str, expected: &[f6
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn v2_chunks_shrink_to_the_advertised_max_message_bytes() {
-    const ADVERTISED_MAX_MESSAGE_BYTES: usize = 300;
-    let (base_url, state, server) = start_mock_server().await;
-    advertise_limits(
-        &state,
-        &[(
-            "x-nominal-max-message-bytes",
-            &ADVERTISED_MAX_MESSAGE_BYTES.to_string(),
-        )],
-    );
-    let stream = build_v2_stream(&base_url, fast_retry_opts(), RecordingListener::new());
-
-    stream
-        .double_writer(ChannelDescriptor::new("limited"))
-        .push(Duration::from_secs(BASE_SECS), 0.0);
-    stream.flush_async().await;
-    {
-        let mut writer = stream.double_writer(ChannelDescriptor::new("limited"));
-        for i in 1..200u64 {
-            writer.push(Duration::from_secs(BASE_SECS + i), i as f64);
-        }
-    }
-    stream.flush_async().await;
-
-    assert_eq!(state.recorded_doubles_for("limited").len(), 200);
-    let sizes = state.chunk_request_bytes.lock().clone();
-    assert!(sizes.len() > 2, "{sizes:?}");
-    assert!(
-        sizes[1..]
-            .iter()
-            .all(|&bytes| bytes <= ADVERTISED_MAX_MESSAGE_BYTES),
-        "{sizes:?}"
-    );
-    drop(stream);
-    server.abort();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn v2_bare_resource_exhausted_from_a_new_server_splits_the_head() {
-    let (base_url, state, server) = start_mock_server().await;
-    advertise_limits(&state, &NEW_SERVER_HEADERS);
-    state.push_chunk_actions([MockAction::EndResourceExhaustedBare]);
-    let stream = build_v2_stream(&base_url, fast_retry_opts(), RecordingListener::new());
-
-    {
-        let mut writer = stream.double_writer(ChannelDescriptor::new("big"));
-        for i in 0..10u64 {
-            writer.push(Duration::from_secs(BASE_SECS + i), i as f64);
-        }
-    }
-    stream.flush_async().await;
-
-    assert_eq!(state.chunks_received.load(Ordering::SeqCst), 3);
-    assert_eq!(state.recorded_doubles_for("big").len(), 10);
-    drop(stream);
-    server.abort();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn v2_bare_resource_exhausted_from_an_old_server_replays_the_head_whole() {
+async fn v2_bare_resource_exhausted_replays_the_head_whole() {
     let (base_url, state, server) = start_mock_server().await;
     state.push_chunk_actions([MockAction::EndResourceExhaustedBare]);
     let stream = build_v2_stream(&base_url, fast_retry_opts(), RecordingListener::new());
@@ -1877,7 +1871,7 @@ async fn v2_stream_throttled_at_open_reconnects_after_the_server_retry_delay() {
     let (base_url, state, server) = start_mock_server().await;
     let retry_delay = Duration::from_millis(400);
     state.open_errors.lock().push_back(status_with_details(
-        Code::ResourceExhausted,
+        Code::Unavailable,
         vec![
             status_details::error_info("THROTTLED", &[("limit", "SERVER_INFLIGHT")]),
             status_details::retry_info(retry_delay),

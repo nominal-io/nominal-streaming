@@ -77,11 +77,11 @@ use super::status_details::ErrorDetails;
 use super::status_details::Reason;
 use super::status_details::ViolationTarget;
 use super::status_details::MAX_SCHEMA_BYTES_METADATA_KEY;
+use super::status_details::NEW_CHANNEL_CREATION_LIMIT;
 use super::status_details::SCHEMA_BYTES_METADATA_KEY;
 use super::transport::GrpcWriteStreamClient;
 use super::transport::OutboundBody;
 use super::transport::OutboundMessage;
-use super::transport::ServerLimits;
 use super::transport::WriteStreamCall;
 use super::DoneOnDrop;
 use crate::consumer::AvroFileConsumer;
@@ -236,8 +236,6 @@ struct ActiveStream {
     accepted_chunk: bool,
     /// Set when the outbound channel's receiver is gone; the response half reports why.
     outbound_closed: bool,
-    /// The limits from the response headers, once applied.
-    limits: Option<ServerLimits>,
 }
 
 impl ActiveStream {
@@ -252,7 +250,6 @@ impl ActiveStream {
             next_seq: 1,
             accepted_chunk: false,
             outbound_closed: false,
-            limits: None,
         }
     }
 }
@@ -710,7 +707,6 @@ impl StreamOwner {
     }
 
     fn handle_response(&mut self, response: WriteStreamResponse) {
-        self.apply_server_limits();
         match response.response {
             Some(Response::Accepted(accepted)) => self.handle_accepted(accepted.sequence_numbers),
             Some(Response::Rejected(rejected)) => self.handle_rejected(rejected),
@@ -891,7 +887,7 @@ impl StreamOwner {
                         ..Carve::default()
                     };
                     match carve_chunk(chunk, &carve, &self.ctx.registry) {
-                        Ok((Some(sent), held)) => {
+                        Ok((sent, held)) => {
                             self.park_throttled_columns(
                                 chunk_id,
                                 sent,
@@ -902,7 +898,7 @@ impl StreamOwner {
                             self.complete_ready_flushes();
                             return;
                         }
-                        Ok((None, whole)) | Err(whole) => chunk = whole,
+                        Err(whole) => chunk = whole,
                     }
                 }
                 if code == Some(Code::InvalidArgument) && !details.violations.is_empty() {
@@ -1241,21 +1237,11 @@ impl StreamOwner {
 
     /// Applies RFC §6.4 Client Rule 2 and the retry classes to a terminal call status.
     fn handle_stream_error(&mut self, status: Status) {
-        self.apply_server_limits();
         let code = status.code();
         let details = ErrorDetails::from_grpc_status(&status);
-        let server_follows_contract = self
-            .active
-            .as_ref()
-            .and_then(|active| active.limits)
-            .is_some_and(|limits| limits.is_advertised());
-        let too_large = says_message_too_large(&status)
-            || (server_follows_contract
-                && code == Code::ResourceExhausted
-                && details.reason.is_none());
+        let too_large = says_message_too_large(&status);
         if code == Code::InvalidArgument {
-            self.drop_unacked_head(&status, V2StreamErrorKind::StreamValidationHeadDropped);
-            self.teardown(ReconnectPolicy::ImmediateIfAccepted);
+            self.drop_invalid_parts_of_head(&status, &details);
         } else if too_large {
             self.split_oversized_head(&status);
         } else if details.reason == Some(Reason::DatasetAccessDenied) {
@@ -1293,7 +1279,7 @@ impl StreamOwner {
             );
             self.teardown(ReconnectPolicy::ImmediateIfAccepted);
             self.reconnect_at = None;
-        } else if code == Code::ResourceExhausted && details.reason == Some(Reason::Throttled) {
+        } else if details.reason == Some(Reason::Throttled) {
             warn!(
                 stream_index = self.ctx.stream_index,
                 limit = details.limit(),
@@ -1717,44 +1703,6 @@ impl StreamOwner {
         }
     }
 
-    /// Applies the limits channel-writer advertised in the response headers, once per call.
-    fn apply_server_limits(&mut self) {
-        let Some(active) = self.active.as_mut() else {
-            return;
-        };
-        if active.limits.is_some() {
-            return;
-        }
-        let Some(limits) = active.call.server_limits() else {
-            return;
-        };
-        active.limits = Some(limits);
-        if let Some(max_message_bytes) = limits.max_message_bytes {
-            self.max_chunk_bytes = self.max_chunk_bytes.min(max_message_bytes);
-        }
-        if let Some(max_schema_bytes) = limits.max_schema_bytes {
-            self.ctx.registry.lower_schema_byte_budget(max_schema_bytes);
-            let declared_bytes = self
-                .ctx
-                .registry
-                .encoded_bytes_of(active.declared_schemas.iter().copied());
-            let room = max_schema_bytes.saturating_sub(declared_bytes);
-            let declared = active.declared_schemas.clone();
-            self.after_schemas_moved(self.ctx.registry.move_schemas_off_full_stream(
-                self.ctx.stream_index,
-                room,
-                &declared,
-                &[],
-            ));
-        }
-        debug!(
-            stream_index = self.ctx.stream_index,
-            ?limits,
-            max_chunk_bytes = self.max_chunk_bytes,
-            "applied channel-writer v2 limits"
-        );
-    }
-
     /// Answers `SCHEMA_LIMIT_EXCEEDED`: lowers the schema budget to the server's and moves the
     /// schemas that do not fit to other streams. The declaration is then sent again without them.
     fn move_schemas_off_this_stream(&mut self, rejected: &[u32], details: &ErrorDetails) {
@@ -1907,6 +1855,85 @@ impl StreamOwner {
 
     /// Answers a message too large for the server: splits the head chunk in two and resends both
     /// halves, and sends smaller chunks from now on. A single point too large is dropped.
+    /// Answers a request that failed validation and ended the stream. When every violation
+    /// names a column or point of the head chunk, only those are dropped and the rest of the
+    /// chunk is replayed first; otherwise the whole head message is dropped.
+    fn drop_invalid_parts_of_head(&mut self, status: &Status, details: &ErrorDetails) {
+        let names_only_chunk_parts = details.unattributed_violations == 0
+            && !details.violations.is_empty()
+            && details
+                .violations
+                .iter()
+                .all(|target| !matches!(target, ViolationTarget::DeclaredSchema(_)));
+        let head = self.active.as_mut().and_then(|active| {
+            match active.unacked.front().map(|entry| &entry.kind) {
+                Some(InFlightKind::Chunk { .. }) if names_only_chunk_parts => {
+                    active.unacked.pop_front()
+                }
+                _ => None,
+            }
+        });
+        let Some(InFlightEntry {
+            kind: InFlightKind::Chunk { chunk_id, chunk },
+            seq,
+            sent_at,
+        }) = head
+        else {
+            self.drop_unacked_head(status, V2StreamErrorKind::StreamValidationHeadDropped);
+            self.teardown(ReconnectPolicy::ImmediateIfAccepted);
+            return;
+        };
+        let carve = Carve {
+            columns: details.chunk_channels(),
+            points: details.chunk_points(),
+        };
+        match carve_chunk(chunk, &carve, &self.ctx.registry) {
+            Ok((kept, invalid)) => {
+                self.ctx.metrics.dec_in_flight_chunks();
+                warn!(
+                    stream_index = self.ctx.stream_index,
+                    seq,
+                    chunk_id,
+                    invalid_columns = carve.columns.len(),
+                    invalid_points = carve.points.values().map(BTreeSet::len).sum::<usize>(),
+                    status_message = status.message(),
+                    "a v2 chunk failed validation; dropping the invalid parts and replaying the rest"
+                );
+                self.queue_resolution(
+                    chunk_id,
+                    invalid,
+                    Outcome::new(
+                        V2StreamErrorKind::StreamValidationHeadDropped,
+                        PointLoss::HeadDropped,
+                        format!(
+                            "chunk columns or points failed validation: {}",
+                            status.message()
+                        ),
+                        Some(status.code() as i32),
+                    ),
+                );
+                self.teardown(ReconnectPolicy::ImmediateIfAccepted);
+                if let Some(kept) = kept {
+                    self.ready_chunks.push_front((chunk_id, kept));
+                }
+            }
+            Err(whole) => {
+                if let Some(active) = self.active.as_mut() {
+                    active.unacked.push_front(InFlightEntry {
+                        kind: InFlightKind::Chunk {
+                            chunk_id,
+                            chunk: whole,
+                        },
+                        seq,
+                        sent_at,
+                    });
+                }
+                self.drop_unacked_head(status, V2StreamErrorKind::StreamValidationHeadDropped);
+                self.teardown(ReconnectPolicy::ImmediateIfAccepted);
+            }
+        }
+    }
+
     fn split_oversized_head(&mut self, status: &Status) {
         let head = self.active.as_mut().and_then(|active| {
             match active.unacked.front().map(|entry| &entry.kind) {
@@ -1961,15 +1988,20 @@ impl StreamOwner {
 
     /// Sends the columns the server did not throttle at once and holds the throttled ones for
     /// the server's delay, or gives up on them once they ran out of retries.
+    ///
+    /// Without a delay, the held columns alone create more channels than the server's limit,
+    /// so they are held as two halves that the server can admit one after the other.
     fn park_throttled_columns(
         &mut self,
         chunk_id: u64,
-        sent: PreparedChunk,
+        sent: Option<PreparedChunk>,
         mut held: PreparedChunk,
         details: &ErrorDetails,
         status_code: Option<i32>,
     ) {
-        self.ready_chunks.push_front((chunk_id, sent));
+        if let Some(sent) = sent {
+            self.ready_chunks.push_front((chunk_id, sent));
+        }
         if held.retry_count >= self.ctx.opts.max_chunk_retries {
             error!(
                 stream_index = self.ctx.stream_index,
@@ -2011,8 +2043,20 @@ impl StreamOwner {
             ?delay,
             "channel-writer throttled some v2 columns; sending the rest now and holding those"
         );
-        self.parked_chunks
-            .push((Instant::now() + delay, chunk_id, held));
+        let until = Instant::now() + delay;
+        let exceeds_the_limit_alone =
+            details.retry_delay.is_none() && details.limit() == Some(NEW_CHANNEL_CREATION_LIMIT);
+        if exceeds_the_limit_alone && held.schema_ids.len() > 1 {
+            match halve_chunk(held, &self.ctx.registry) {
+                Ok((first, second)) => {
+                    self.parked_chunks.push((until, chunk_id, first));
+                    self.parked_chunks.push((until, chunk_id, second));
+                }
+                Err(whole) => self.parked_chunks.push((until, chunk_id, whole)),
+            }
+            return;
+        }
+        self.parked_chunks.push((until, chunk_id, held));
     }
 
     /// Returns parked chunks whose delay has passed to the front of `ready_chunks`.

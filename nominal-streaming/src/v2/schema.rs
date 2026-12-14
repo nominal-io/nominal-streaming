@@ -267,6 +267,7 @@ impl PoolSchemaRegistry {
     }
 
     /// Total encoded size of the registered schemas among `schema_ids`.
+    #[cfg(test)]
     pub(crate) fn encoded_bytes_of(&self, schema_ids: impl IntoIterator<Item = u32>) -> usize {
         let inner = self.inner.read();
         schema_ids
