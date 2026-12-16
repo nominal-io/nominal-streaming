@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   bump-theme:
-    uses: nominal-io/nominal-sphinx-theme/.github/workflows/bump-theme.yml@e34ea8eabe2ff474853cf62b90d58d0030322fc3 # main, 2026-12-14
+    uses: nominal-io/nominal-sphinx-theme/.github/workflows/bump-theme.yml@0d09fa4daad9537e87e5dfe6d5aa328b6e77de0b # main, 2026-12-15
     secrets:
       NOMBOT_APP_ID: ${{ secrets.NOMBOT_APP_ID }}
       NOMBOT_PRIVATE_KEY: ${{ secrets.NOMBOT_PRIVATE_KEY }}
