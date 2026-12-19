@@ -20,6 +20,7 @@ pyo3 = { version = "0.30", features = [
 
 nominal-api = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
+url = { workspace = true }
 
 # Logging setup
 tracing = { workspace = true }
