@@ -42,7 +42,7 @@ jobs:
         run: just build-docs-newest
       - name: "Built docs: upload and preview"
         if: always()
-        uses: nominal-io/nominal-sphinx-theme/.github/actions/docs-preview@e9033f4d555176504a731d817fece7377f74ea32 # main, 2026-12-17
+        uses: nominal-io/nominal-sphinx-theme/.github/actions/docs-preview@5a54d62179c8b461a38b0723df6d7ce6b0febe33 # main, 2026-12-18
         with:
           path: docs/_build/dirhtml
           job-status: ${{ job.status }}
@@ -52,6 +52,6 @@ jobs:
   docs-gate:
     needs: docs-build
     if: always()
-    uses: nominal-io/nominal-sphinx-theme/.github/workflows/docs-gate.yml@e9033f4d555176504a731d817fece7377f74ea32 # main, 2026-12-17
+    uses: nominal-io/nominal-sphinx-theme/.github/workflows/docs-gate.yml@5a54d62179c8b461a38b0723df6d7ce6b0febe33 # main, 2026-12-18
     with:
       docs-result: ${{ needs.docs-build.result }}
