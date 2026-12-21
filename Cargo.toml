@@ -6,7 +6,7 @@ resolver = "2"
 default-members = ["nominal-streaming"]
 
 [workspace.dependencies]
-apache-avro = { version = "0.17.0", features = ["snappy"] }
+apache-avro = { version = "0.17.0", features = ["snappy", "zstandard"] }
 async-channel = "2.5.0"
 chrono = "0.4.44"
 conjure-error = "5"
@@ -27,7 +27,7 @@ tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 url = "2.5.8"
 # default-features = false drops zstd's `legacy`, `arrays`, and `zdict_builder` features; the
 # request encoder needs none of them, and it trims the zstd-sys C build for every consumer.
-zstd = { version = "0.14", default-features = false }
+zstd = { version = "0.14", features = ["zstdmt"], default-features = false }
 
 # Test dependencies
 rstest = { version = "0.28.0", default-features = false }
