@@ -1574,9 +1574,9 @@ dependencies = [
 
 [[package]]
 name = "nominal-api"
-version = "0.1558.0"
+version = "0.1601.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ad5358bb9135cda630b3a814504eb29319a2a40b678aeeb710e3e6ff7e68dea7"
+checksum = "5df095ae04d28ed22136092a5e7e173b24b21bdb8ba629e3c6b7bea9ffd5c647"
 dependencies = [
  "nominal-api-conjure",
  "nominal-api-proto",
@@ -1584,9 +1584,9 @@ dependencies = [
 
 [[package]]
 name = "nominal-api-conjure"
-version = "0.1558.0"
+version = "0.1601.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8611e1c84d07a2b313a43fc0feee10f143bb32b90f7e856e7d343cdd6904fc8e"
+checksum = "ae5edcd2d2d7189cbaa63745e892790b7326804ef4b6fd2973ca5a50aa783ffd"
 dependencies = [
  "conjure-error",
  "conjure-http",
@@ -1595,9 +1595,9 @@ dependencies = [
 
 [[package]]
 name = "nominal-api-proto"
-version = "0.1558.0"
+version = "0.1601.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7dc57a241ff299c75f00221ec8946a62290ba347368fe5d81e993f7e6849f80f"
+checksum = "b6a9e33d25e8941afc66e5452b77afa7e3cfdac22c7775095a06171aa7a34b58"
 dependencies = [
  "prost",
  "tonic",
